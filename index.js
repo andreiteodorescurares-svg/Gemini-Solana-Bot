@@ -6,6 +6,11 @@ const CHAT_ID = String(process.env.TELEGRAM_CHAT_ID || '');
 const PORT = process.env.PORT || 8000;
 const STATE_FILE = './state.json';
 
+const TG_HOST = 'https://' + 'api.telegram.org' + '/bot' + TOKEN;
+const RUG_HOST = 'https://' + 'api.rugcheck.xyz' + '/v1/tokens/';
+const DEX_PROF = 'https://' + '://dexscreener.com' + '/token-profiles/latest/v1';
+const DEX_TOK = 'https://' + '://dexscreener.com' + '/latest/dex/tokens/';
+
 if (!TOKEN || !CHAT_ID) {
   console.error('Mancano TELEGRAM_TOKEN o TELEGRAM_CHAT_ID');
   process.exit(1);
@@ -32,9 +37,7 @@ try {
   if (fs.existsSync(STATE_FILE)) {
     state = Object.assign(DEFAULT_STATE(), JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')));
   }
-} catch (e) {
-  console.error('Errore lettura state:', e.message);
-}
+} catch (e) {}
 
 function saveState() {
   try {
@@ -49,7 +52,7 @@ function getTotalEquity() {
 
 async function sendTg(text) {
   try {
-    await fetch('https://telegram.org' + TOKEN + '/sendMessage', {
+    await fetch(TG_HOST + '/sendMessage', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ chat_id: CHAT_ID, text: text, parse_mode: 'HTML', disable_web_page_preview: true })
@@ -65,14 +68,14 @@ async function sendBackupFile() {
     form.append('chat_id', CHAT_ID);
     form.append('caption', '💾 Backup automatico | Equity: $' + getTotalEquity().toFixed(2));
     form.append('document', new Blob([JSON.stringify(state, null, 2)], { type: 'application/json' }), 'backup_solana_bot.json');
-    await fetch('https://telegram.org' + TOKEN + '/sendDocument', { method: 'POST', body: form });
+    await fetch(TG_HOST + '/sendDocument', { method: 'POST', body: form });
   } catch (e) {}
 }
 
 let lastUpdateId = 0;
 async function pollTelegramCommands() {
   try {
-    const res = await fetch('https://telegram.org' + TOKEN + '/getUpdates?offset=' + (lastUpdateId + 1) + '&timeout=5');
+    const res = await fetch(TG_HOST + '/getUpdates?offset=' + (lastUpdateId + 1) + '&timeout=5');
     const data = await res.json();
     if (!data.ok || !data.result) return;
     for (const upd of data.result) {
@@ -119,7 +122,7 @@ async function checkRug(mint, liqUsd, fdv) {
   try {
     const controller = new AbortController();
     const id = setTimeout(() => controller.abort(), 3500);
-    const res = await fetch('https://rugcheck.xyz' + mint + '/report/summary', { signal: controller.signal });
+    const res = await fetch(RUG_HOST + mint + '/report/summary', { signal: controller.signal });
     clearTimeout(id);
     if (res.ok) {
       const data = await res.json();
@@ -138,7 +141,7 @@ async function updateOpenPositions() {
   if (!state.positions.length) return;
   const mints = Array.from(new Set(state.positions.map(p => p.mint))).join(',');
   try {
-    const res = await fetch('https://dexscreener.com' + mints);
+    const res = await fetch(DEX_TOK + mints);
     const data = await res.json();
     const pairs = data.pairs || [];
 
@@ -238,90 +241,18 @@ async function scanMarket() {
   if (state.positions.length >= 2) return;
 
   try {
-    const profRes = await fetch('https://dexscreener.com');
+    const profRes = await fetch(DEX_PROF);
     const profiles = await profRes.json();
     const solMints = Array.from(new Set((profiles || []).filter(t => t.chainId === 'solana').map(t => t.tokenAddress))).slice(0, 20);
     if (!solMints.length) return;
 
-    const pairsRes = await fetch('https://dexscreener.com' + solMints.join(','));
+    const pairsRes = await fetch(DEX_TOK + solMints.join(','));
     const pairsData = await pairsRes.json();
     const pairs = (pairsData.pairs || []).filter(p => p.chainId === 'solana');
 
     for (const pair of pairs) {
       if (state.positions.length >= 2) break;
-const mint = pair.baseToken && pair.baseToken.address;
-if (!mint || state.seenMints[mint]) continue;
-state.seenMints[mint] = Date.now();
-state.scannedCount++;
-const liq = (pair.liquidity && pair.liquidity.usd) ? pair.liquidity.usd : 0;
-const vol5m = (pair.volume && pair.volume.m5) ? pair.volume.m5 : 0;
-const vol1h = (pair.volume && pair.volume.h1) ? pair.volume.h1 : 0;
-const buys5m = (pair.txns && pair.txns.m5 && pair.txns.m5.buys) ? pair.txns.m5.buys : 0;
-const sells5m = (pair.txns && pair.txns.m5 && pair.txns.m5.sells) ? pair.txns.m5.sells : 0;
-const totalTx5m = buys5m + sells5m;
-const buyRatio = totalTx5m > 0 ? (buys5m / totalTx5m) * 100 : 0;
-const chg1h = (pair.priceChange && pair.priceChange.h1) ? pair.priceChange.h1 : 0;
-const ageHours = pair.pairCreatedAt ? (Date.now() - pair.pairCreatedAt) / 3600000 : 1;
-if (ageHours > 24 || liq < 10000 || vol5m < 2000 || buyRatio <= 55 || chg1h >= 300) {
-state.filteredCount++;
-continue;
-}
-const signals = [];
-if (vol1h > 0 && vol5m > (vol1h / 12) * 3) signals.push('VolSpike');
-if (buyRatio >= 65) signals.push('BuyRatio ' + buyRatio.toFixed(0) + '%');
-if (totalTx5m >= 40) signals.push('TxnFlow ' + totalTx5m + '/5m');
-if (signals.length < 1) {
-state.filteredCount++;
-continue;
-}
-const rug = await checkRug(mint, liq, pair.fdv || 0);
-if (!rug.pass) {
-state.filteredCount++;
-continue;
-}
-let pct = 0.30;
-if (state.consecutiveLosses >= 2) pct *= 0.5;
-const size = Math.min(state.cash * 0.95, eq * pct);
-if (size < 0.5) continue;
-const entryPrice = parseFloat(pair.priceUsd);
-if (!entryPrice || entryPrice <= 0) continue;
-state.cash -= size;
-const symbol = (pair.baseToken && pair.baseToken.symbol) ? pair.baseToken.symbol : 'TOKEN';
-const dex = pair.dexId || 'solana';
-state.positions.push({
-mint: mint,
-pairAddress: pair.pairAddress,
-symbol: symbol,
-dex: dex,
-entryPrice: entryPrice,
-currentPrice: entryPrice,
-highestPrice: entryPrice,
-initialCost: size,
-remainingCost: size,
-tp1Hit: false,
-tp2Hit: false,
-openedAt: Date.now()
-});
-saveState();
-await sendTg(
-'🟢 ENTER $' + symbol + ' (' + dex + ')\n' +
-'💵 Size: $' + size.toFixed(2) + ' | Entry: $' + entryPrice.toFixed(6) + '\n' +
-'💧 Liq: $' + (liq / 1000).toFixed(1) + 'k | Vol 5m: $' + (vol5m / 1000).toFixed(1) + 'k\n' +
-'📡 Segnali: ' + signals.join(', ') + '\n' +
-'🛡️ ' + rug.reason
-);
-}
-saveState();
-} catch (e) {
-console.error('Scan error:', e.message);
-}
-}
-setInterval(() => {
-const cutoff = Date.now() - 3600000;
-for (const k of Object.keys(state.seenMints)) {
-if (state.seenMints[k] < cutoff) delete state.seenMints[k];
-}
-}, 3600000);
+      const mint = pair.baseToken && pair.baseToken.address;
 setInterval(sendBackupFile, 6 * 3600000);
 setInterval(async () => {
 await updateOpenPositions();
