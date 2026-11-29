@@ -30,7 +30,7 @@ const DEFAULT_STATE = () => ({
 let state = DEFAULT_STATE();
 try {
   if (fs.existsSync(STATE_FILE)) {
-    state = { ...DEFAULT_STATE(), ...JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')) };
+    state = Object.assign(DEFAULT_STATE(), JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')));
   }
 } catch (e) {
   console.error('Errore lettura state:', e.message);
@@ -49,10 +49,10 @@ function getTotalEquity() {
 
 async function sendTg(text) {
   try {
-    await fetch(`https://telegram.org{TOKEN}/sendMessage`, {
+    await fetch('https://telegram.org' + TOKEN + '/sendMessage', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ chat_id: CHAT_ID, text, parse_mode: 'HTML', disable_web_page_preview: true })
+      body: JSON.stringify({ chat_id: CHAT_ID, text: text, parse_mode: 'HTML', disable_web_page_preview: true })
     });
   } catch (e) {
     console.error('TG error:', e.message);
@@ -63,16 +63,16 @@ async function sendBackupFile() {
   try {
     const form = new FormData();
     form.append('chat_id', CHAT_ID);
-    form.append('caption', `💾 Backup automatico | Equity: $${getTotalEquity().toFixed(2)}`);
+    form.append('caption', '💾 Backup automatico | Equity: $' + getTotalEquity().toFixed(2));
     form.append('document', new Blob([JSON.stringify(state, null, 2)], { type: 'application/json' }), 'backup_solana_bot.json');
-    await fetch(`https://telegram.org{TOKEN}/sendDocument`, { method: 'POST', body: form });
+    await fetch('https://telegram.org' + TOKEN + '/sendDocument', { method: 'POST', body: form });
   } catch (e) {}
 }
 
 let lastUpdateId = 0;
 async function pollTelegramCommands() {
   try {
-    const res = await fetch(`https://telegram.org{TOKEN}/getUpdates?offset=${lastUpdateId + 1}&timeout=5`);
+    const res = await fetch('https://telegram.org' + TOKEN + '/getUpdates?offset=' + (lastUpdateId + 1) + '&timeout=5');
     const data = await res.json();
     if (!data.ok || !data.result) return;
     for (const upd of data.result) {
@@ -91,18 +91,18 @@ async function pollTelegramCommands() {
           ? state.positions.map(p => {
               const mult = (p.currentPrice / p.entryPrice).toFixed(2);
               const pPct = (((p.currentPrice - p.entryPrice) / p.entryPrice) * 100).toFixed(1);
-              return `• <b>$${p.symbol}</b> (${p.dex}): ${pPct > 0 ? '+' : ''}${pPct}% (${mult}x) | Size $${p.remainingCost.toFixed(2)}`;
+              return '• <b>$' + p.symbol + '</b> (' + p.dex + '): ' + (pPct > 0 ? '+' : '') + pPct + '% (' + mult + 'x) | Size $' + p.remainingCost.toFixed(2);
             }).join('\n')
           : 'Nessuna posizione aperta';
 
         await sendTg(
-          `📊 <b>GEMINI SOLANA BOT (24/7)</b>\n\n` +
-          `💰 <b>Equity:</b> $${eq.toFixed(2)} (${pnl >= 0 ? '+' : ''}$${pnl.toFixed(2)} / ${pnlPct}%)\n` +
-          `💵 <b>Cash libero:</b> $${state.cash.toFixed(2)} | Peak: $${state.peakEquity.toFixed(2)}\n` +
-          `🏆 <b>Trade chiusi:</b> ${tot} (${state.wins}W / ${state.losses}L - WR ${wr}%)\n` +
-          `🔍 <b>Scansionati:</b> ${state.scannedCount} | Scartati: ${state.filteredCount}\n` +
-          `⚖️ <b>Sizer:</b> ${state.consecutiveLosses >= 2 ? 'HALVED (-50%)' : 'FULL (30%)'}\n\n` +
-          `📈 <b>Posizioni attive (${state.positions.length}/2):</b>\n${posList}`
+          '📊 <b>GEMINI SOLANA BOT (24/7)</b>\n\n' +
+          '💰 <b>Equity:</b> $' + eq.toFixed(2) + ' (' + (pnl >= 0 ? '+' : '') + '$' + pnl.toFixed(2) + ' / ' + pnlPct + '%)\n' +
+          '💵 <b>Cash libero:</b> $' + state.cash.toFixed(2) + ' | Peak: $' + state.peakEquity.toFixed(2) + '\n' +
+          '🏆 <b>Trade chiusi:</b> ' + tot + ' (' + state.wins + 'W / ' + state.losses + 'L - WR ' + wr + '%)\n' +
+          '🔍 <b>Scansionati:</b> ' + state.scannedCount + ' | Scartati: ' + state.filteredCount + '\n' +
+          '⚖️ <b>Sizer:</b> ' + (state.consecutiveLosses >= 2 ? 'HALVED (-50%)' : 'FULL (30%)') + '\n\n' +
+          '📈 <b>Posizioni attive (' + state.positions.length + '/2):</b>\n' + posList
         );
       } else if (cmd === '/backup') {
         await sendBackupFile();
@@ -119,7 +119,7 @@ async function checkRug(mint, liqUsd, fdv) {
   try {
     const controller = new AbortController();
     const id = setTimeout(() => controller.abort(), 3500);
-    const res = await fetch(`https://rugcheck.xyz{mint}/report/summary`, { signal: controller.signal });
+    const res = await fetch('https://rugcheck.xyz' + mint + '/report/summary', { signal: controller.signal });
     clearTimeout(id);
     if (res.ok) {
       const data = await res.json();
@@ -127,7 +127,7 @@ async function checkRug(mint, liqUsd, fdv) {
       const rugged = data.rugged === true;
       const highRisks = (data.risks || []).filter(r => r.level === 'danger' || r.level === 'error');
       if (rugged || highRisks.length > 0 || score > 2500) return { pass: false, reason: 'RugCheck Danger' };
-      return { pass: true, reason: `RugCheck OK (${score})` };
+      return { pass: true, reason: 'RugCheck OK (' + score + ')' };
     }
   } catch (e) {}
   if (fdv > 0 && liqUsd / fdv < 0.04) return { pass: false, reason: 'Liq/FDV troppo basso' };
@@ -136,19 +136,19 @@ async function checkRug(mint, liqUsd, fdv) {
 
 async function updateOpenPositions() {
   if (!state.positions.length) return;
-  const mints = [...new Set(state.positions.map(p => p.mint))].join(',');
+  const mints = Array.from(new Set(state.positions.map(p => p.mint))).join(',');
   try {
-    const res = await fetch(`https://dexscreener.com{mints}`);
+    const res = await fetch('https://dexscreener.com' + mints);
     const data = await res.json();
     const pairs = data.pairs || [];
 
     for (let i = state.positions.length - 1; i >= 0; i--) {
       const pos = state.positions[i];
-      const pair = pairs.find(p => p.pairAddress === pos.pairAddress) || pairs.find(p => p.baseToken?.address === pos.mint);
+      const pair = pairs.find(p => p.pairAddress === pos.pairAddress) || pairs.find(p => p.baseToken && p.baseToken.address === pos.mint);
       if (!pair) continue;
 
       const price = parseFloat(pair.priceUsd || pos.currentPrice);
-      const liq = pair.liquidity?.usd || 0;
+      const liq = (pair.liquidity && pair.liquidity.usd) ? pair.liquidity.usd : 0;
       pos.currentPrice = price;
       if (price > pos.highestPrice) pos.highestPrice = price;
 
@@ -163,7 +163,7 @@ async function updateOpenPositions() {
         state.losses++;
         state.consecutiveLosses++;
         state.positions.splice(i, 1);
-        await sendTg(`🚨 <b>EXIT (LP PULLED) $${pos.symbol}</b>\nPrezzo: $${price.toFixed(6)} (${pnlPct.toFixed(1)}%)\nEquity: $${getTotalEquity().toFixed(2)}`);
+        await sendTg('🚨 <b>EXIT (LP PULLED) $' + pos.symbol + '</b>\nPrezzo: $' + price.toFixed(6) + ' (' + pnlPct.toFixed(1) + '%)\nEquity: $' + getTotalEquity().toFixed(2));
         continue;
       }
 
@@ -173,7 +173,7 @@ async function updateOpenPositions() {
         state.cash += realized;
         pos.remainingCost -= sellCost;
         pos.tp1Hit = true;
-        await sendTg(`🎯 <b>TP1 (2x) $${pos.symbol}</b>\nVenduto 40% (+$${(realized - sellCost).toFixed(2)})\nEquity: $${getTotalEquity().toFixed(2)}`);
+        await sendTg('🎯 <b>TP1 (2x) $' + pos.symbol + '</b>\nVenduto 40% (+$' + (realized - sellCost).toFixed(2) + ')\nEquity: $' + getTotalEquity().toFixed(2));
       }
 
       if (!pos.tp2Hit && mult >= 4.0) {
@@ -182,7 +182,7 @@ async function updateOpenPositions() {
         state.cash += realized;
         pos.remainingCost -= sellCost;
         pos.tp2Hit = true;
-        await sendTg(`🚀 <b>TP2 (4x) $${pos.symbol}</b>\nVenduto 30% (+$${(realized - sellCost).toFixed(2)})\nEquity: $${getTotalEquity().toFixed(2)}`);
+        await sendTg('🚀 <b>TP2 (4x) $' + pos.symbol + '</b>\nVenduto 30% (+$' + (realized - sellCost).toFixed(2) + ')\nEquity: $' + getTotalEquity().toFixed(2));
       }
 
       let exitReason = null;
@@ -209,10 +209,10 @@ async function updateOpenPositions() {
         if (eq > state.peakEquity) state.peakEquity = eq;
 
         await sendTg(
-          `${netTradePnl >= 0 ? '✅' : '🛑'} <b>EXIT $${pos.symbol}</b> (${exitReason})\n` +
-          `Entry: $${pos.entryPrice.toFixed(6)} → Exit: $${price.toFixed(6)}\n` +
-          `PnL Trade: <b>${netTradePnl >= 0 ? '+' : ''}$${netTradePnl.toFixed(2)}</b> (${pnlPct.toFixed(1)}%)\n` +
-          `💰 Equity: <b>$${eq.toFixed(2)}</b>`
+          (netTradePnl >= 0 ? '✅' : '🛑') + ' <b>EXIT $' + pos.symbol + '</b> (' + exitReason + ')\n' +
+          'Entry: $' + pos.entryPrice.toFixed(6) + ' → Exit: $' + price.toFixed(6) + '\n' +
+          'PnL Trade: <b>' + (netTradePnl >= 0 ? '+' : '') + '$' + netTradePnl.toFixed(2) + '</b> (' + pnlPct.toFixed(1) + '%)\n' +
+          '💰 Equity: <b>$' + eq.toFixed(2) + '</b>'
         );
       }
     }
@@ -229,7 +229,7 @@ async function scanMarket() {
   if (dd <= -30) {
     if (!state.paused) {
       state.paused = true;
-      await sendTg(`⚠️ <b>DRAWDOWN LIMIT -30% RAGGIUNTO</b>\nBot in pausa automatica. Invia /reset per riavviare.`);
+      await sendTg('⚠️ <b>DRAWDOWN LIMIT -30% RAGGIUNTO</b>\nBot in pausa automatica. Invia /reset per riavviare.');
       saveState();
     }
     return;
@@ -240,28 +240,27 @@ async function scanMarket() {
   try {
     const profRes = await fetch('https://dexscreener.com');
     const profiles = await profRes.json();
-    const solMints = [...new Set((profiles || []).filter(t => t.chainId === 'solana').map(t => t.tokenAddress))].slice(0, 20);
+    const solMints = Array.from(new Set((profiles || []).filter(t => t.chainId === 'solana').map(t => t.tokenAddress))).slice(0, 20);
     if (!solMints.length) return;
 
-    const pairsRes = await fetch(`https://dexscreener.com{solMints.join(',')}`);
+    const pairsRes = await fetch('https://dexscreener.com' + solMints.join(','));
     const pairsData = await pairsRes.json();
     const pairs = (pairsData.pairs || []).filter(p => p.chainId === 'solana');
 
     for (const pair of pairs) {
       if (state.positions.length >= 2) break;
-      const mint = pair.baseToken?.address;
-      if (!mint || state.seenMints[mint]) continue;
-      state.seenMints[mint] = Date.now();
-      state.scannedCount++;
-
-      const liq = pair.liquidity?.usd || 0;
-      const vol5m = pair.volume?.m5 || 0;
-      const vol1h = pair.volume?.h1 || 0;
-const buys5m = pair.txns?.m5?.buys || 0;
-const sells5m = pair.txns?.m5?.sells || 0;
+const mint = pair.baseToken && pair.baseToken.address;
+if (!mint || state.seenMints[mint]) continue;
+state.seenMints[mint] = Date.now();
+state.scannedCount++;
+const liq = (pair.liquidity && pair.liquidity.usd) ? pair.liquidity.usd : 0;
+const vol5m = (pair.volume && pair.volume.m5) ? pair.volume.m5 : 0;
+const vol1h = (pair.volume && pair.volume.h1) ? pair.volume.h1 : 0;
+const buys5m = (pair.txns && pair.txns.m5 && pair.txns.m5.buys) ? pair.txns.m5.buys : 0;
+const sells5m = (pair.txns && pair.txns.m5 && pair.txns.m5.sells) ? pair.txns.m5.sells : 0;
 const totalTx5m = buys5m + sells5m;
 const buyRatio = totalTx5m > 0 ? (buys5m / totalTx5m) * 100 : 0;
-const chg1h = pair.priceChange?.h1 || 0;
+const chg1h = (pair.priceChange && pair.priceChange.h1) ? pair.priceChange.h1 : 0;
 const ageHours = pair.pairCreatedAt ? (Date.now() - pair.pairCreatedAt) / 3600000 : 1;
 if (ageHours > 24 || liq < 10000 || vol5m < 2000 || buyRatio <= 55 || chg1h >= 300) {
 state.filteredCount++;
@@ -269,8 +268,8 @@ continue;
 }
 const signals = [];
 if (vol1h > 0 && vol5m > (vol1h / 12) * 3) signals.push('VolSpike');
-if (buyRatio >= 65) signals.push(BuyRatio ${buyRatio.toFixed(0)}%);
-if (totalTx5m >= 40) signals.push(TxnFlow ${totalTx5m}/5m);
+if (buyRatio >= 65) signals.push('BuyRatio ' + buyRatio.toFixed(0) + '%');
+if (totalTx5m >= 40) signals.push('TxnFlow ' + totalTx5m + '/5m');
 if (signals.length < 1) {
 state.filteredCount++;
 continue;
@@ -287,14 +286,14 @@ if (size < 0.5) continue;
 const entryPrice = parseFloat(pair.priceUsd);
 if (!entryPrice || entryPrice <= 0) continue;
 state.cash -= size;
-const symbol = pair.baseToken?.symbol || 'TOKEN';
+const symbol = (pair.baseToken && pair.baseToken.symbol) ? pair.baseToken.symbol : 'TOKEN';
 const dex = pair.dexId || 'solana';
 state.positions.push({
-mint,
+mint: mint,
 pairAddress: pair.pairAddress,
-symbol,
-dex,
-entryPrice,
+symbol: symbol,
+dex: dex,
+entryPrice: entryPrice,
 currentPrice: entryPrice,
 highestPrice: entryPrice,
 initialCost: size,
@@ -305,11 +304,11 @@ openedAt: Date.now()
 });
 saveState();
 await sendTg(
-🟢 <b>ENTER $${symbol}</b> (${dex})\n +
-💵 Size: <b>$${size.toFixed(2)}</b> | Entry: $${entryPrice.toFixed(6)}\n +
-💧 Liq: $${(liq / 1000).toFixed(1)}k | Vol 5m: $${(vol5m / 1000).toFixed(1)}k\n +
-📡 Segnali: ${signals.join(', ')}\n +
-🛡️ ${rug.reason}
+'🟢 ENTER $' + symbol + ' (' + dex + ')\n' +
+'💵 Size: $' + size.toFixed(2) + ' | Entry: $' + entryPrice.toFixed(6) + '\n' +
+'💧 Liq: $' + (liq / 1000).toFixed(1) + 'k | Vol 5m: $' + (vol5m / 1000).toFixed(1) + 'k\n' +
+'📡 Segnali: ' + signals.join(', ') + '\n' +
+'🛡️ ' + rug.reason
 );
 }
 saveState();
@@ -331,8 +330,8 @@ await scanMarket();
 setInterval(pollTelegramCommands, 3000);
 http.createServer((req, res) => {
 res.writeHead(200, { 'Content-Type': 'text/plain' });
-res.end(Gemini Solana Bot Active | Equity: $${getTotalEquity().toFixed(2)});
+res.end('Gemini Solana Bot Active | Equity: $' + getTotalEquity().toFixed(2));
 }).listen(PORT, () => {
-console.log(Server avviato sulla porta ${PORT});
-sendTg(🚀 <b>Gemini Solana Bot avviato 24/7!</b>\nSaldo: $${getTotalEquity().toFixed(2)}\nComandi: /status | /backup | /reset);
+console.log('Server avviato sulla porta ' + PORT);
+sendTg('🚀 Gemini Solana Bot avviato 24/7!\nSaldo: $' + getTotalEquity().toFixed(2) + '\nComandi: /status | /backup | /reset');
 });
