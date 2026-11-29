@@ -1,44 +1,41 @@
-
-```javascript
 'use strict';
 
 // ============================================================================
-// GEMINI BOT - Server Cloud 24/7 & Motore di Paper Trading su Solana
-// Node.js 18 o superiore, zero dipendenze esterne: solo http, fs, path e fetch nativo.
+// GEMINI BOT - motore di trading simulato (paper trading) su Solana
+// Node.js 18 o superiore, zero dipendenze: solo http, fs e fetch nativo.
 //
 // Variabili ambiente:
 //   TELEGRAM_TOKEN     token del bot Telegram
 //   TELEGRAM_CHAT_ID   chat autorizzata (notifiche e comandi)
 //   PORT               porta HTTP (default 8000)
 //   STATE_FILE         opzionale, default ./state.json
-//   SCAN_MS            opzionale, intervallo scansione nuovi token in ms (default 15000)
-//   PRICE_CHECK_MS     opzionale, intervallo controllo prezzi posizioni aperte (default 5000)
+//   SCAN_MS            opzionale, intervallo di scansione in ms (default 15000)
 //
 // Avvio: node index.js
 // ============================================================================
 
 var fs = require('fs');
 var http = require('http');
-var path = require('path');
 
 var TOKEN = String(process.env.TELEGRAM_TOKEN || '').trim();
 var CHAT_ID = String(process.env.TELEGRAM_CHAT_ID || '').trim();
 var PORT = parseInt(process.env.PORT || '8000', 10);
 if (!(PORT > 0)) PORT = 8000;
 var STATE_FILE = process.env.STATE_FILE || './state.json';
-var INDEX_HTML_FILE = path.join(__dirname, 'index.html');
 
 var CFG = {
   startEquity: 10.0,
   scanMs: parseInt(process.env.SCAN_MS || '15000', 10) || 15000,
-  priceCheckMs: parseInt(process.env.PRICE_CHECK_MS || '5000', 10) || 5000,
-  // filtri universo & anti-falling-knife
+  // filtri universo (solo campi reali di DexScreener)
   maxAgeH: 24,
   minLiq: 10000,
   minVol5m: 2000,
-  minBuyRatio: 0.68,
+  minBuyRatio: 0.55,
   maxCh1: 300,
-  minSignals: 2,
+  minSignals: 1,
+  // fallback del rug check (se l'API RugCheck non risponde)
+  fbMinLiq: 15000,
+  fbMinLiqFdv: 0.02,
   // sizer
   sizePct: 0.30,
   minTradeUsd: 1.0,
@@ -72,8 +69,6 @@ var lastCycle = { at: 0, tokens: 0, cands: 0 };
 var rugCache = {};
 var rugBlockedUntil = 0;
 var lastSaveErr = 0;
-var scanRunning = false;
-var priceCheckRunning = false;
 
 // ---------------------------------------------------------------------------
 // Utilita
@@ -159,23 +154,8 @@ function isMint(s) {
   return true;
 }
 
-function formatTimeIt(ts) {
-  try {
-    return new Date(ts || Date.now()).toLocaleTimeString('it-IT', {
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit'
-    });
-  } catch (e) {
-    var d = new Date(ts || Date.now());
-    return String(d.getHours()).padStart(2, '0') + ':' +
-      String(d.getMinutes()).padStart(2, '0') + ':' +
-      String(d.getSeconds()).padStart(2, '0');
-  }
-}
-
 // ---------------------------------------------------------------------------
-// Stato (persistenza su state.json + log strutturati)
+// Stato (persistenza su state.json)
 // ---------------------------------------------------------------------------
 
 function freshState() {
@@ -188,8 +168,6 @@ function freshState() {
     peakEquity: CFG.startEquity,
     positions: [],
     closed: [],
-    logs: [],
-    equityHistory: [{ at: t, time: formatTimeIt(t), equity: CFG.startEquity }],
     wins: 0,
     losses: 0,
     consecutiveLosses: 0,
@@ -206,42 +184,6 @@ function freshState() {
   };
 }
 
-function pushEventLog(type, ticker, reason, details) {
-  if (!state) return;
-  if (!Array.isArray(state.logs)) state.logs = [];
-  var now = Date.now();
-  state.logs.unshift({
-    id: now + '-' + Math.random().toString(36).slice(2, 6),
-    at: now,
-    time: formatTimeIt(now),
-    type: String(type || 'SYSTEM'),
-    ticker: String(ticker || 'BOT'),
-    reason: String(reason || ''),
-    details: details ? String(details) : ''
-  });
-  if (state.logs.length > 50) {
-    state.logs.length = 50;
-  }
-}
-
-function recordEquityPoint() {
-  if (!state) return;
-  if (!Array.isArray(state.equityHistory)) state.equityHistory = [];
-  var eq = totalEquity();
-  var now = Date.now();
-  var last = state.equityHistory[state.equityHistory.length - 1];
-  if (!last || now - num(last.at) >= 30000 || Math.abs(num(last.equity) - eq) >= 0.01) {
-    state.equityHistory.push({
-      at: now,
-      time: formatTimeIt(now),
-      equity: eq
-    });
-    if (state.equityHistory.length > 180) {
-      state.equityHistory = state.equityHistory.slice(state.equityHistory.length - 180);
-    }
-  }
-}
-
 function loadState() {
   try {
     if (fs.existsSync(STATE_FILE)) {
@@ -250,11 +192,6 @@ function loadState() {
         var base = freshState();
         var keys = Object.keys(saved);
         for (var i = 0; i < keys.length; i++) base[keys[i]] = saved[keys[i]];
-        if (!Array.isArray(base.logs)) base.logs = [];
-        if (base.logs.length > 50) base.logs.length = 50;
-        if (!Array.isArray(base.equityHistory) || base.equityHistory.length === 0) {
-          base.equityHistory = [{ at: Date.now(), time: formatTimeIt(Date.now()), equity: round2(base.cash) }];
-        }
         log('stato caricato da ' + STATE_FILE);
         return base;
       }
@@ -269,7 +206,6 @@ function saveState() {
   if (!state) return;
   try {
     if (state.closed.length > 300) state.closed = state.closed.slice(state.closed.length - 300);
-    if (Array.isArray(state.logs) && state.logs.length > 50) state.logs.length = 50;
     trimObj(state.seen, 3000);
     trimObj(state.used, 1000);
     trimObj(state.reasons, 800);
@@ -379,7 +315,7 @@ async function sendBackup(caption) {
 }
 
 // ---------------------------------------------------------------------------
-// DexScreener: scoperta token, coppie e prezzi posizioni aperte
+// DexScreener: scoperta token e coppie
 // ---------------------------------------------------------------------------
 
 function pairRank(p) {
@@ -388,32 +324,8 @@ function pairRank(p) {
   return (has(DEX_OK, id) ? 1000000000000 : 0) + liq;
 }
 
-async function fetchPairsByMints(mintsList) {
-  var best = {};
-  var clean = [];
-  var seenMint = {};
-  for (var i = 0; i < mintsList.length; i++) {
-    var m = mintsList[i];
-    if (isMint(m) && !has(seenMint, m)) {
-      seenMint[m] = 1;
-      clean.push(m);
-    }
-  }
-  for (var c = 0; c < clean.length; c += 30) {
-    var batch = clean.slice(c, c + 30).join(',');
-    var data = await fetchJson('https://api.dexscreener.com/latest/dex/tokens/' + batch, null, 10000);
-    var pairs = data && Array.isArray(data.pairs) ? data.pairs : [];
-    for (var k = 0; k < pairs.length; k++) {
-      var p = pairs[k];
-      if (!p || p.chainId !== 'solana' || !p.baseToken) continue;
-      var addr = p.baseToken.address;
-      if (!has(seenMint, addr)) continue;
-      if (!has(best, addr) || pairRank(p) > pairRank(best[addr])) best[addr] = p;
-    }
-  }
-  return best;
-}
-
+// Restituisce una mappa mint -> miglior coppia. I token in portafoglio
+// vengono sempre inclusi per aggiornare i prezzi.
 async function fetchPairs(extraMints) {
   var results = await Promise.allSettled([
     fetchJson('https://api.dexscreener.com/token-profiles/latest/v1', null, 10000),
@@ -442,11 +354,24 @@ async function fetchPairs(extraMints) {
   }
   if (okCount === 0) throw new Error('DexScreener non raggiungibile');
   all = all.slice(0, 90);
-  return await fetchPairsByMints(all);
+  var best = {};
+  for (var c = 0; c < all.length; c += 30) {
+    var mints = all.slice(c, c + 30).join(',');
+    var data = await fetchJson('https://api.dexscreener.com/latest/dex/tokens/' + mints, null, 12000);
+    var pairs = data && Array.isArray(data.pairs) ? data.pairs : [];
+    for (var k = 0; k < pairs.length; k++) {
+      var p = pairs[k];
+      if (!p || p.chainId !== 'solana' || !p.baseToken) continue;
+      var addr = p.baseToken.address;
+      if (!has(want, addr)) continue;
+      if (!has(best, addr) || pairRank(p) > pairRank(best[addr])) best[addr] = p;
+    }
+  }
+  return best;
 }
 
 // ---------------------------------------------------------------------------
-// Metriche e filtri (anti-falling-knife + minBuyRatio 0.68 + minSignals 2)
+// Metriche e filtri (solo campi realmente forniti da DexScreener)
 // ---------------------------------------------------------------------------
 
 function pairMetrics(p, now) {
@@ -491,84 +416,77 @@ function evaluate(m) {
   if (m.ageH !== null && m.ageH > CFG.maxAgeH) return no('AGE', 'Eta ' + m.ageH.toFixed(1) + 'h > ' + CFG.maxAgeH + 'h');
   if (m.liq < CFG.minLiq) return no('LIQ', 'Liquidita ' + fmtK(m.liq) + ' < ' + fmtK(CFG.minLiq));
   if (m.v5 < CFG.minVol5m) return no('VOL', 'Volume 5m ' + fmtK(m.v5) + ' < ' + fmtK(CFG.minVol5m));
-  if (!(m.buyRatio >= CFG.minBuyRatio)) {
-    return no('BUY', 'Buy ratio ' + pct(m.buyRatio) + ' < ' + pct(CFG.minBuyRatio) + ' (' + m.buys + 'B/' + m.sells + 'S in 5m)');
+  if (!(m.buyRatio > CFG.minBuyRatio)) {
+    return no('BUY', 'Buy ratio ' + pct(m.buyRatio) + ' <= ' + pct(CFG.minBuyRatio) + ' (' + m.buys + 'B/' + m.sells + 'S in 5m)');
   }
-  if (!(m.ch1 > 0)) {
-    return no('KNIFE', 'Anti-falling-knife: variazione 1h ' + m.ch1.toFixed(1) + '% <= 0%');
-  }
-  if (m.ch1 >= CFG.maxCh1) {
-    return no('CHASE', 'Variazione 1h +' + m.ch1.toFixed(0) + '% >= +' + CFG.maxCh1 + '% (anti-chase)');
-  }
-
+  if (m.ch1 >= CFG.maxCh1) return no('CHASE', 'Variazione 1h +' + m.ch1.toFixed(0) + '% >= +' + CFG.maxCh1 + '% (anti-chase)');
   var sig = [];
   if (m.spike >= 2) sig.push('VolSpike ' + m.spike.toFixed(1) + 'x');
-  if (m.buyRatio > 0.70) sig.push('BuyRatio ' + pct(m.buyRatio));
+  if (m.buyRatio > 0.7) sig.push('BuyRatio ' + pct(m.buyRatio));
   if (m.tx >= 30) sig.push('TxnFlow ' + m.tx + '/5m');
   if (m.ch1 > 10) sig.push('1hMomentum +' + m.ch1.toFixed(0) + '%');
-
   if (sig.length < CFG.minSignals) {
-    return no('SIGNAL', 'Segnali insufficienti (' + sig.length + '/' + CFG.minSignals + '): [' + (sig.join(', ') || 'nessuno') + ']');
+    return no('SIGNAL', 'Nessun segnale scanner: spike ' + m.spike.toFixed(1) + 'x < 2x, buy ' + pct(m.buyRatio) +
+      ' <= 70%, tx ' + m.tx + ' < 30, 1h ' + m.ch1.toFixed(0) + '% <= 10%');
   }
   return { ok: true, signals: sig, score: scoreOf(m, sig.length) };
 }
 
 // ---------------------------------------------------------------------------
-// RugCheck FAIL-CLOSED: nessun ingresso al buio se RugCheck fallisce o e in pausa
+// Rug check: API RugCheck.xyz, con fallback su liquidita e liquidita/FDV
 // ---------------------------------------------------------------------------
+
+function fallbackRug(m, why) {
+  var ratio = m.fdv > 0 ? m.liq / m.fdv : null;
+  var tag = 'RugCheck non disponibile (' + why + ') - fallback metriche';
+  if (m.liq < CFG.fbMinLiq) {
+    return { pass: false, src: 'Fallback', reason: 'RUG CHECK FAIL - ' + tag + ': liquidita ' + fmtK(m.liq) + ' < ' + fmtK(CFG.fbMinLiq) };
+  }
+  if (ratio !== null && ratio < CFG.fbMinLiqFdv) {
+    return { pass: false, src: 'Fallback', reason: 'RUG CHECK FAIL - ' + tag + ': liq/FDV ' + (ratio * 100).toFixed(2) + '% < ' + (CFG.fbMinLiqFdv * 100).toFixed(0) + '%' };
+  }
+  return {
+    pass: true,
+    src: 'Fallback',
+    reason: tag + ' OK: liq ' + fmtK(m.liq) + ', liq/FDV ' + (ratio === null ? 'n/d' : (ratio * 100).toFixed(1) + '%')
+  };
+}
 
 async function checkRug(m) {
   var mint = m.mint;
   var hit = rugCache[mint];
   if (hit && Date.now() - hit.t < 600000) return hit.res;
-
-  if (Date.now() < rugBlockedUntil) {
-    return {
-      pass: false,
-      src: 'RugCheck',
-      reason: 'RUG CHECK SKIP (fail-closed): API RugCheck temporaneamente in pausa dopo errore'
-    };
-  }
-
-  try {
-    var rep = await fetchJson('https://api.rugcheck.xyz/v1/tokens/' + mint + '/report/summary', null, 7000);
-    var risks = rep && Array.isArray(rep.risks) ? rep.risks : [];
-    var danger = [];
-    for (var i = 0; i < risks.length; i++) {
-      if (risks[i] && String(risks[i].level).toLowerCase() === 'danger') {
-        danger.push(String(risks[i].name || 'danger'));
+  var why = 'API in pausa dopo errore';
+  if (Date.now() >= rugBlockedUntil) {
+    try {
+      var rep = await fetchJson('https://api.rugcheck.xyz/v1/tokens/' + mint + '/report/summary', null, 7000);
+      var risks = rep && Array.isArray(rep.risks) ? rep.risks : [];
+      var danger = [];
+      for (var i = 0; i < risks.length; i++) {
+        if (risks[i] && String(risks[i].level).toLowerCase() === 'danger') danger.push(String(risks[i].name || 'danger'));
       }
+      var score = 'n/d';
+      if (rep && rep.score_normalised !== undefined && rep.score_normalised !== null) score = rep.score_normalised;
+      else if (rep && rep.score !== undefined && rep.score !== null) score = rep.score;
+      var res;
+      if (danger.length > 0) {
+        res = {
+          pass: false,
+          src: 'RugCheck',
+          reason: 'RUG CHECK FAIL (RugCheck score ' + score + '): ' + danger.slice(0, 3).join(', ') + (danger.length > 3 ? ' +' + (danger.length - 3) : '')
+        };
+      } else {
+        res = { pass: true, src: 'RugCheck', reason: 'RugCheck PASS (score ' + score + ', ' + risks.length + ' flag non critici)' };
+      }
+      rugCache[mint] = { t: Date.now(), res: res };
+      trimObj(rugCache, 300);
+      return res;
+    } catch (e) {
+      why = e.name === 'AbortError' ? 'timeout' : (e.message || 'rete');
+      if (e.status !== 404) rugBlockedUntil = Date.now() + 120000;
     }
-    var score = 'n/d';
-    if (rep && rep.score_normalised !== undefined && rep.score_normalised !== null) score = rep.score_normalised;
-    else if (rep && rep.score !== undefined && rep.score !== null) score = rep.score;
-
-    var res;
-    if (danger.length > 0) {
-      res = {
-        pass: false,
-        src: 'RugCheck',
-        reason: 'RUG CHECK FAIL (score ' + score + '): ' + danger.slice(0, 3).join(', ') + (danger.length > 3 ? ' +' + (danger.length - 3) : '')
-      };
-    } else {
-      res = {
-        pass: true,
-        src: 'RugCheck',
-        reason: 'RugCheck PASS (score ' + score + ', ' + risks.length + ' flag non critici)'
-      };
-    }
-    rugCache[mint] = { t: Date.now(), res: res };
-    trimObj(rugCache, 300);
-    return res;
-  } catch (e) {
-    var why = e.name === 'AbortError' ? 'timeout' : (e.message || 'errore rete');
-    if (e.status !== 404) rugBlockedUntil = Date.now() + 60000;
-    return {
-      pass: false,
-      src: 'RugCheck',
-      reason: 'RUG CHECK SKIP (fail-closed): errore verifica API (' + why + ')'
-    };
   }
+  return fallbackRug(m, why);
 }
 
 // ---------------------------------------------------------------------------
@@ -598,6 +516,7 @@ function findPosition(mint) {
   return null;
 }
 
+// Scarto con motivo esatto; lo stesso motivo sulla stessa coppia non si ripete
 function discard(key, ticker, code, reason, isRug) {
   if (state.reasons[key] === code) return;
   state.reasons[key] = code;
@@ -605,7 +524,6 @@ function discard(key, ticker, code, reason, isRug) {
   state.filtered++;
   if (isRug) state.rugBlocks++;
   log('FILTERED ' + ticker + ' [' + code + '] ' + reason);
-  pushEventLog('FILTERED', ticker, '[' + code + '] ' + reason);
 }
 
 function openPosition(cand, rug) {
@@ -646,16 +564,11 @@ function openPosition(cand, rug) {
   state.positions.push(pos);
   state.used[m.mint] = Date.now();
   trimObj(state.used, 1000);
-
-  var summaryReason = 'Split 1/2: ' + money(t1) + ' di ' + money(target) + ' (' + pct(alloc) + ' equity) @ ' + priceFmt(fill) + ' [slip ' + (slip * 100).toFixed(2) + '%]';
-  var detailsStr = 'DEX: ' + m.dex + ' | Liq ' + fmtK(m.liq) + ' | Vol5m ' + fmtK(m.v5) + ' | Buy ' + pct(m.buyRatio) + ' | 1h +' + m.ch1.toFixed(0) + '% | ' + cand.a.signals.join(', ') + ' | ' + rug.reason;
-
   log('ENTER ' + m.ticker + ' ' + money(t1) + ' di ' + money(target) + ' @ ' + priceFmt(fill));
-  pushEventLog('ENTER', m.ticker, summaryReason, detailsStr);
-
   tgSend('<b>ENTER</b> ' + esc(m.ticker) + ' (' + esc(m.dex) + ')' + NL +
-    summaryReason + NL +
-    'Liq ' + fmtK(m.liq) + ' | Vol5m ' + fmtK(m.v5) + ' | Buy ' + pct(m.buyRatio) + ' | 1h +' + m.ch1.toFixed(0) + '%' + NL +
+    'Split 1/2: ' + money(t1) + ' di ' + money(target) + ' (' + pct(alloc) + ' equity) @ ' + priceFmt(fill) +
+    ' [slip ' + (slip * 100).toFixed(2) + '%]' + NL +
+    'Liq ' + fmtK(m.liq) + ' | Vol5m ' + fmtK(m.v5) + ' | Buy ' + pct(m.buyRatio) + ' | 1h ' + (m.ch1 >= 0 ? '+' : '') + m.ch1.toFixed(0) + '%' + NL +
     'Segnali: ' + esc(cand.a.signals.join(', ')) + NL +
     esc(rug.reason) + NL +
     'Equity ' + money(totalEquity()) + ' | Cassa ' + money(state.cash) + NL +
@@ -676,11 +589,7 @@ function fillTranche2(pos) {
   pos.tokens += bought;
   pos.tokensBought += bought;
   pos.investedUsd = round2(pos.investedUsd + pos.tranche2Usd);
-
-  var reasonStr = 'Split 2/2: ' + money(pos.tranche2Usd) + ' @ ' + priceFmt(fill) + ' [slip ' + (slip * 100).toFixed(2) + '%]';
   log('ENTER ' + pos.ticker + ' split 2/2 ' + money(pos.tranche2Usd) + ' @ ' + priceFmt(fill));
-  pushEventLog('ENTER', pos.ticker, reasonStr, 'Posizione completa: ' + money(pos.plannedUsd) + ' | Equity ' + money(totalEquity()));
-
   tgSend('<b>ENTER</b> ' + esc(pos.ticker) + ' - split 2/2' + NL +
     money(pos.tranche2Usd) + ' @ ' + priceFmt(fill) + ' [slip ' + (slip * 100).toFixed(2) + '%]' + NL +
     'Posizione completa: ' + money(pos.plannedUsd) + ' | Equity ' + money(totalEquity()) + ' | Cassa ' + money(state.cash));
@@ -694,11 +603,7 @@ function partialSell(pos, frac, label) {
   pos.realizedUsd = round2(pos.realizedUsd + proceeds);
   state.cash = round2(state.cash + proceeds);
   var mult = pos.currentPrice / pos.entryPrice;
-
-  var reasonStr = label + ': venduto ' + (frac * 100).toFixed(0) + '% per ' + money(proceeds) + ' @ ' + priceFmt(pos.currentPrice) + ' (' + mult.toFixed(2) + 'x)';
   log('TP ' + pos.ticker + ' ' + label + ' incasso ' + money(proceeds));
-  pushEventLog('EXIT', pos.ticker, reasonStr, 'Equity: ' + money(totalEquity()));
-
   tgSend('<b>TP</b> ' + esc(pos.ticker) + ' - ' + esc(label) + NL +
     'Venduto ' + (frac * 100).toFixed(0) + '% della posizione per ' + money(proceeds) + ' @ ' + priceFmt(pos.currentPrice) +
     ' (' + mult.toFixed(2) + 'x)' + NL +
@@ -722,24 +627,10 @@ function closePosition(pos, reason) {
     state.losses++;
     state.consecutiveLosses++;
   }
-  state.closed.push({
-    ticker: pos.ticker,
-    mint: pos.mint,
-    net: net,
-    pnlPct: round2(pnlPct),
-    invested: invested,
-    reason: reason,
-    at: Date.now()
-  });
+  state.closed.push({ ticker: pos.ticker, mint: pos.mint, net: net, pnlPct: round2(pnlPct), invested: invested, reason: reason, at: Date.now() });
   var eq = totalEquity();
   if (eq > state.peakEquity) state.peakEquity = eq;
-
-  var logReason = reason + ': Netto ' + smoney(net) + ' (' + (pnlPct >= 0 ? '+' : '') + pnlPct.toFixed(1) + '%) @ ' + priceFmt(pos.currentPrice);
-  var logDetails = 'Incassato ' + money(returned) + ' su ' + money(invested) + ' investiti | Equity: ' + money(eq);
   log('EXIT ' + pos.ticker + ' ' + reason + ' netto ' + smoney(net));
-  pushEventLog('EXIT', pos.ticker, logReason, logDetails);
-  recordEquityPoint();
-
   tgSend('<b>EXIT</b> ' + esc(pos.ticker) + ' - ' + esc(reason) + NL +
     'Netto ' + smoney(net) + ' (' + (pnlPct >= 0 ? '+' : '') + pnlPct.toFixed(1) + '%) @ ' + priceFmt(pos.currentPrice) + NL +
     'Incassato ' + money(returned) + ' su ' + money(invested) + ' investiti' + NL +
@@ -790,61 +681,13 @@ function checkDrawdown() {
     state.paused = true;
     state.pauseReason = 'Drawdown ' + dd.toFixed(1) + '% dal picco ' + money(state.peakEquity) + ' (limite -' + CFG.ddStopPct + '%)';
     log('STOP DRAWDOWN: ' + state.pauseReason);
-    pushEventLog('SYSTEM', 'EQUITY_GUARD', 'STOP DRAWDOWN: ' + state.pauseReason);
     tgSend('<b>STOP DRAWDOWN</b>' + NL + esc(state.pauseReason) + NL +
       'Nuovi ingressi in pausa fino a /reset. Le posizioni aperte restano gestite (TP e stop).');
   }
 }
 
 // ---------------------------------------------------------------------------
-// Controllo rapido prezzi posizioni aperte (ogni 5000 ms)
-// ---------------------------------------------------------------------------
-
-async function checkOpenPositionsFast() {
-  if (!state || state.positions.length === 0) return;
-  var runId = state.runId;
-  var held = [];
-  for (var i = 0; i < state.positions.length; i++) {
-    held.push(state.positions[i].mint);
-  }
-  var pairs = await fetchPairsByMints(held);
-  if (state.runId !== runId) return;
-  var prices = {};
-  var mints = Object.keys(pairs);
-  for (var j = 0; j < mints.length; j++) {
-    var px = num(pairs[mints[j]].priceUsd);
-    if (px > 0) prices[mints[j]] = px;
-  }
-  managePositions(prices);
-  checkDrawdown();
-  recordEquityPoint();
-  saveState();
-}
-
-async function priceWatchLoop() {
-  while (true) {
-    var t0 = Date.now();
-    if (!priceCheckRunning && state && state.positions.length > 0) {
-      priceCheckRunning = true;
-      try {
-        await checkOpenPositionsFast();
-      } catch (e) {
-        try {
-          managePositions({});
-          saveState();
-        } catch (x) {
-          log('errore fast price check: ' + x.message);
-        }
-      } finally {
-        priceCheckRunning = false;
-      }
-    }
-    await sleep(Math.max(1000, CFG.priceCheckMs - (Date.now() - t0)));
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Scansione nuovi token (ogni 15000 ms)
+// Scansione e ciclo principale
 // ---------------------------------------------------------------------------
 
 async function scan(pairs, runId) {
@@ -913,7 +756,6 @@ async function cycle() {
   if (!state.paused) cands = await scan(pairs, runId);
   if (state.runId !== runId) return;
   checkDrawdown();
-  recordEquityPoint();
   lastCycle = { at: Date.now(), tokens: mints.length, cands: cands };
   cycleCount++;
   if (cycleCount % 4 === 1) {
@@ -925,26 +767,21 @@ async function cycle() {
 async function scanLoop() {
   while (true) {
     var t0 = Date.now();
-    if (!scanRunning) {
-      scanRunning = true;
+    try {
+      await cycle();
+      failStreak = 0;
+    } catch (e) {
+      failStreak++;
+      log('errore ciclo (' + failStreak + '): ' + e.message);
+      if (failStreak === 20) {
+        tgSend('<b>ATTENZIONE</b> 20 cicli consecutivi falliti: ' + esc(e.message));
+      }
       try {
-        await cycle();
-        failStreak = 0;
-      } catch (e) {
-        failStreak++;
-        log('errore ciclo (' + failStreak + '): ' + e.message);
-        if (failStreak === 20) {
-          pushEventLog('SYSTEM', 'SCANNER', '20 cicli consecutivi falliti: ' + e.message);
-          tgSend('<b>ATTENZIONE</b> 20 cicli consecutivi falliti: ' + esc(e.message));
-        }
-        try {
-          managePositions({});
-          saveState();
-        } catch (x) {
-          log('errore gestione posizioni: ' + x.message);
-        }
-      } finally {
-        scanRunning = false;
+        // anche senza dati nuovi applica i time stop alle posizioni aperte
+        managePositions({});
+        saveState();
+      } catch (x) {
+        log('errore gestione posizioni: ' + x.message);
       }
     }
     await sleep(Math.max(1000, CFG.scanMs - (Date.now() - t0)));
@@ -952,19 +789,8 @@ async function scanLoop() {
 }
 
 // ---------------------------------------------------------------------------
-// Comandi Telegram & Reset
+// Comandi Telegram
 // ---------------------------------------------------------------------------
-
-function performReset(sourceLabel) {
-  var prevOffset = tgOffset;
-  state = freshState();
-  state.tgOffset = prevOffset;
-  rugCache = {};
-  rugBlockedUntil = 0;
-  pushEventLog('SYSTEM', 'GEMINI_BOT', 'Reset sessione (' + sourceLabel + ') — Equity iniziale ' + money(state.cash));
-  saveState();
-  log('RESET eseguito da ' + sourceLabel);
-}
 
 function helpText() {
   return '<b>Gemini Bot</b> - paper trading Solana 24/7' + NL +
@@ -1031,7 +857,12 @@ async function handleUpdate(u) {
     } catch (e) {
       log('backup pre-reset fallito: ' + e.message);
     }
-    performReset('Telegram');
+    state = freshState();
+    state.tgOffset = tgOffset;
+    rugCache = {};
+    rugBlockedUntil = 0;
+    saveState();
+    log('RESET eseguito da Telegram');
     tgSend('<b>RESET</b> eseguito. Equity ' + money(state.cash) + ', nessuna posizione aperta, contatori azzerati.');
   } else {
     tgSend('Comando non riconosciuto. Usa /start per la lista dei comandi.');
@@ -1091,138 +922,20 @@ async function checkBackup() {
 }
 
 // ---------------------------------------------------------------------------
-// API Payload & Server HTTP (Dashboard PWA + API + Healthcheck)
+// Server HTTP (health check) e avvio
 // ---------------------------------------------------------------------------
-
-function buildPublicState() {
-  var eq = totalEquity();
-  return {
-    ok: true,
-    serverTime: Date.now(),
-    bootAt: bootAt,
-    lastCycle: lastCycle,
-    config: {
-      scanMs: CFG.scanMs,
-      priceCheckMs: CFG.priceCheckMs,
-      minBuyRatio: CFG.minBuyRatio,
-      minSignals: CFG.minSignals,
-      maxPositions: CFG.maxPositions,
-      ddStopPct: CFG.ddStopPct
-    },
-    equity: eq,
-    cash: round2(state.cash),
-    peakEquity: round2(state.peakEquity),
-    startEquity: round2(state.startEquity),
-    positions: state.positions,
-    closed: state.closed,
-    wins: state.wins,
-    losses: state.losses,
-    consecutiveLosses: state.consecutiveLosses,
-    scanned: state.scanned,
-    filtered: state.filtered,
-    rugBlocks: state.rugBlocks,
-    paused: Boolean(state.paused),
-    pauseReason: state.pauseReason || '',
-    equityHistory: Array.isArray(state.equityHistory) ? state.equityHistory : [],
-    logs: Array.isArray(state.logs) ? state.logs.slice(0, 50) : []
-  };
-}
-
-function sendJson(res, statusCode, obj) {
-  var body = JSON.stringify(obj);
-  res.writeHead(statusCode, {
-    'Content-Type': 'application/json; charset=utf-8',
-    'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type',
-    'Cache-Control': 'no-store'
-  });
-  res.end(body);
-}
 
 function startServer() {
   var server = http.createServer(function (req, res) {
-    var rawUrl = String(req.url || '/');
-    var pathname = rawUrl.split('?')[0];
-    var method = String(req.method || 'GET').toUpperCase();
-
-    if (method === 'OPTIONS') {
-      res.writeHead(204, {
-        'Access-Control-Allow-Origin': '*',
-        'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-        'Access-Control-Allow-Headers': 'Content-Type'
-      });
-      res.end();
-      return;
-    }
-
-    if (method === 'GET' && pathname === '/health') {
-      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
-      res.end('OK');
-      return;
-    }
-
-    if (method === 'GET' && pathname === '/manifest.json') {
-      var iconSvg = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'%3E%3Crect width='512' height='512' rx='112' fill='%230b0f19'/%3E%3Crect x='24' y='24' width='464' height='464' rx='96' fill='none' stroke='%2310b981' stroke-width='16'/%3E%3Ctext x='50%25' y='55%25' dominant-baseline='middle' text-anchor='middle' fill='%2334d399' font-family='monospace' font-weight='bold' font-size='210'%3EGB%3C/text%3E%3C/svg%3E";
-      sendJson(res, 200, {
-        name: 'Gemini Bot',
-        short_name: 'Gemini Bot',
-        description: 'Solana 24/7 Autonomous Paper Trading Terminal',
-        start_url: '/',
-        scope: '/',
-        display: 'standalone',
-        orientation: 'portrait',
-        theme_color: '#0b0f19',
-        background_color: '#0b0f19',
-        icons: [
-          { src: iconSvg, sizes: '192x192', type: 'image/svg+xml', purpose: 'any maskable' },
-          { src: iconSvg, sizes: '512x512', type: 'image/svg+xml', purpose: 'any maskable' }
-        ]
-      });
-      return;
-    }
-
-    if (method === 'GET' && pathname === '/api/state') {
-      sendJson(res, 200, buildPublicState());
-      return;
-    }
-
-    if (method === 'POST' && pathname === '/api/reset') {
-      performReset('Web Dashboard');
-      if (tgReady()) {
-        tgSend('<b>RESET</b> eseguito dalla Web Dashboard. Equity ' + money(state.cash) + ', contatori azzerati.');
-      }
-      sendJson(res, 200, { ok: true, message: 'Sessione resettata', state: buildPublicState() });
-      return;
-    }
-
-    if (method === 'GET' && (pathname === '/' || pathname === '/index.html')) {
-      fs.readFile(INDEX_HTML_FILE, 'utf8', function (err, html) {
-        if (err) {
-          res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
-          res.end('Errore lettura index.html: ' + err.message);
-          return;
-        }
-        res.writeHead(200, {
-          'Content-Type': 'text/html; charset=utf-8',
-          'Cache-Control': 'no-cache'
-        });
-        res.end(html);
-      });
-      return;
-    }
-
-    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
-    res.end('Not Found');
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    res.end('OK');
   });
-
   server.on('error', function (e) {
     log('errore server http: ' + e.message);
     process.exit(1);
   });
-
   server.listen(PORT, '0.0.0.0', function () {
-    log('server HTTP + PWA + API in ascolto sulla porta ' + PORT);
+    log('server HTTP in ascolto sulla porta ' + PORT);
   });
   return server;
 }
@@ -1240,10 +953,6 @@ function main() {
   }
   state = loadState();
   tgOffset = num(state.tgOffset);
-  pushEventLog('SYSTEM', 'SERVER_BOOT', 'Gemini Bot 24/7 avviato su Railway — Equity ' + money(totalEquity()));
-  recordEquityPoint();
-  saveState();
-
   startServer();
   process.on('SIGTERM', function () { shutdown('SIGTERM'); });
   process.on('SIGINT', function () { shutdown('SIGINT'); });
@@ -1253,7 +962,6 @@ function main() {
   process.on('uncaughtException', function (e) {
     log('uncaughtException: ' + e.message);
   });
-
   log('Gemini Bot avviato. Equity ' + money(totalEquity()) + ', posizioni aperte ' + state.positions.length);
   if (tgReady()) {
     tgSend('<b>Gemini Bot avviato</b>' + NL + 'Equity ' + money(totalEquity()) + ' | posizioni aperte ' + state.positions.length + NL +
@@ -1261,10 +969,8 @@ function main() {
   } else {
     log('ATTENZIONE: TELEGRAM_TOKEN o TELEGRAM_CHAT_ID mancanti, notifiche e comandi disattivati');
   }
-
   setInterval(checkBackup, 60 * 1000);
   tgLoop();
-  priceWatchLoop();
   scanLoop();
 }
 
@@ -1282,823 +988,3 @@ if (require.main === module) {
     CFG: CFG
   };
 }
-```
-
----
-
-### 2. `index.html` (Dashboard PWA 100% Sincronizzata col Server)
-
-```html:Gemini Bot PWA Dashboard:index.html
-<!DOCTYPE html>
-<html lang="it" class="dark">
-<head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <title>Gemini Bot — Solana 24/7 Cloud Terminal</title>
-
-    <!-- PWA Meta Tags -->
-    <link rel="manifest" href="/manifest.json" />
-    <meta name="theme-color" content="#0b0f19" />
-    <meta name="mobile-web-app-capable" content="yes" />
-    <meta name="apple-mobile-web-app-capable" content="yes" />
-    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-    <meta name="apple-mobile-web-app-title" content="Gemini Bot" />
-    <link rel="apple-touch-icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'%3E%3Crect width='512' height='512' rx='112' fill='%230b0f19'/%3E%3Crect x='24' y='24' width='464' height='464' rx='96' fill='none' stroke='%2310b981' stroke-width='16'/%3E%3Ctext x='50%25' y='55%25' dominant-baseline='middle' text-anchor='middle' fill='%2334d399' font-family='monospace' font-weight='bold' font-size='210'%3EGB%3C/text%3E%3C/svg%3E" />
-
-    <script src="https://cdn.tailwindcss.com"></script>
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
-    <script>
-        tailwind.config = {
-            darkMode: 'class',
-            theme: {
-                extend: {
-                    fontFamily: {
-                        sans: ['Inter', 'system-ui', 'sans-serif'],
-                        mono: ['JetBrains Mono', 'monospace'],
-                    }
-                }
-            }
-        };
-    </script>
-    <style>
-        * {
-            box-sizing: border-box;
-        }
-        body {
-            background-color: #0b0f19;
-            color: #e2e8f0;
-            font-family: 'Inter', system-ui, sans-serif;
-            overflow-x: hidden;
-        }
-        .font-mono {
-            font-family: 'JetBrains Mono', monospace;
-        }
-        .panel-glow {
-            box-shadow: 0 0 0 1px rgba(30, 41, 59, 0.9), 0 12px 30px -12px rgba(0, 0, 0, 0.75);
-        }
-        .custom-scrollbar::-webkit-scrollbar {
-            width: 6px;
-            height: 6px;
-        }
-        .custom-scrollbar::-webkit-scrollbar-track {
-            background: rgba(15, 23, 42, 0.6);
-            border-radius: 9999px;
-        }
-        .custom-scrollbar::-webkit-scrollbar-thumb {
-            background: rgba(71, 85, 105, 0.7);
-            border-radius: 9999px;
-        }
-        .custom-scrollbar::-webkit-scrollbar-thumb:hover {
-            background: rgba(100, 116, 139, 0.9);
-        }
-        @keyframes pulseDot {
-            0%, 100% { opacity: 1; transform: scale(1); }
-            50% { opacity: 0.45; transform: scale(0.85); }
-        }
-        .animate-pulse-dot {
-            animation: pulseDot 1.6s ease-in-out infinite;
-        }
-        canvas#equity-canvas {
-            display: block;
-            width: 100%;
-            height: 100%;
-        }
-    </style>
-</head>
-<body class="min-h-screen bg-[#0b0f19] text-slate-100 antialiased selection:bg-emerald-500/30 selection:text-emerald-200">
-    <!-- Top Terminal Header Bar -->
-    <header class="sticky top-0 z-30 border-b border-slate-800/90 bg-[#0b0f19]/95 backdrop-blur-md">
-        <div class="mx-auto max-w-[1440px] px-3 sm:px-6 py-3">
-            <div class="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
-                <!-- Brand & Live Cloud Status -->
-                <div class="flex flex-wrap items-center justify-between sm:justify-start gap-3">
-                    <div class="flex items-center gap-2.5">
-                        <div class="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-emerald-500/20 via-cyan-500/20 to-violet-500/20 border border-emerald-500/30 text-emerald-400 font-mono font-bold text-sm">
-                            GB
-                        </div>
-                        <div>
-                            <div class="flex items-center gap-2">
-                                <h1 class="text-sm sm:text-base font-bold tracking-tight text-white">GEMINI BOT</h1>
-                                <span class="rounded-md bg-emerald-500/15 border border-emerald-500/30 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-300">
-                                    RAILWAY CLOUD 24/7
-                                </span>
-                            </div>
-                            <p class="text-[11px] text-slate-400">Raydium • Pump.fun • PumpSwap • Meteora • Server-Synced PWA</p>
-                        </div>
-                    </div>
-
-                    <div class="flex items-center gap-2 rounded-xl bg-slate-900/90 border border-slate-800 px-3 py-1.5">
-                        <span id="status-indicator" class="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse-dot"></span>
-                        <span id="sim-status-text" class="text-xs font-mono font-semibold text-emerald-400 uppercase tracking-wider">SYNCING...</span>
-                    </div>
-                </div>
-
-                <!-- Server Telemetry & Controls -->
-                <div class="flex flex-wrap items-center gap-2 sm:gap-2.5">
-                    <div class="flex items-center gap-1.5 rounded-xl bg-slate-900/95 border border-slate-800 px-3 py-1.5 font-mono text-xs">
-                        <span class="text-[10px] text-slate-400">UPTIME:</span>
-                        <span id="server-uptime" class="font-bold text-white">--</span>
-                    </div>
-
-                    <div class="flex items-center gap-1.5 rounded-xl bg-slate-900/95 border border-slate-800 px-3 py-1.5 font-mono text-xs">
-                        <span class="text-[10px] text-slate-400">ULTIMO CICLO:</span>
-                        <span id="last-cycle-age" class="font-bold text-cyan-300">--</span>
-                    </div>
-
-                    <div class="flex items-center gap-1.5 rounded-xl bg-slate-900/95 border border-cyan-500/30 px-2.5 py-1.5 font-mono text-xs">
-                        <span class="text-cyan-300">SYNC: <strong id="sync-countdown">5s</strong></span>
-                        <button
-                            type="button"
-                            onclick="fetchServerState(true)"
-                            class="rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/30 px-2 py-0.5 text-cyan-200 font-semibold transition cursor-pointer"
-                        >
-                            Aggiorna
-                        </button>
-                    </div>
-
-                    <button
-                        type="button"
-                        onclick="resetServerSession()"
-                        title="Reset Sessione sul Server"
-                        class="rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 px-2.5 py-1.5 font-mono text-xs font-semibold text-rose-300 hover:text-rose-100 transition cursor-pointer"
-                    >
-                        ↻ Reset Server
-                    </button>
-                </div>
-            </div>
-        </div>
-    </header>
-
-    <!-- Main Content Container -->
-    <main class="mx-auto max-w-[1440px] px-3 sm:px-6 py-4 sm:py-6 space-y-5">
-        <!-- Drawdown / Connection Alert Banner -->
-        <div id="alert-banner" class="hidden rounded-2xl border border-rose-500/40 bg-rose-950/40 px-4 py-3 text-xs sm:text-sm text-rose-200 font-mono flex items-center justify-between gap-3">
-            <span id="alert-banner-text"></span>
-            <button type="button" onclick="dismissAlertBanner()" class="rounded-lg bg-rose-500/20 px-2.5 py-1 text-xs text-rose-100 hover:bg-rose-500/30 cursor-pointer">
-                Chiudi
-            </button>
-        </div>
-
-        <!-- Top KPI Summary Cards -->
-        <section class="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-3 sm:gap-4">
-            <div class="rounded-2xl bg-[#0d1321] border border-slate-800/90 p-3.5 sm:p-4 panel-glow">
-                <div class="text-[11px] font-mono uppercase tracking-wider text-slate-400">Total Equity</div>
-                <div id="kpi-equity" class="mt-1 font-mono text-lg sm:text-2xl font-bold text-white">$10.00</div>
-                <div id="kpi-pnl" class="mt-1 font-mono text-xs text-slate-400">+$0.00 (0.0%)</div>
-            </div>
-
-            <div class="rounded-2xl bg-[#0d1321] border border-slate-800/90 p-3.5 sm:p-4 panel-glow">
-                <div class="text-[11px] font-mono uppercase tracking-wider text-slate-400">Available Cash</div>
-                <div id="kpi-cash" class="mt-1 font-mono text-lg sm:text-2xl font-bold text-cyan-300">$10.00</div>
-                <div id="kpi-peak" class="mt-1 font-mono text-xs text-slate-400">Peak: $10.00</div>
-            </div>
-
-            <div class="rounded-2xl bg-[#0d1321] border border-slate-800/90 p-3.5 sm:p-4 panel-glow">
-                <div class="text-[11px] font-mono uppercase tracking-wider text-slate-400">Closed Trades</div>
-                <div id="kpi-trades" class="mt-1 font-mono text-lg sm:text-2xl font-bold text-white">0</div>
-                <div id="kpi-winrate" class="mt-1 font-mono text-xs text-slate-400">0W / 0L (0%)</div>
-            </div>
-
-            <div class="rounded-2xl bg-[#0d1321] border border-slate-800/90 p-3.5 sm:p-4 panel-glow">
-                <div class="text-[11px] font-mono uppercase tracking-wider text-slate-400">Open Positions</div>
-                <div id="kpi-open-slots" class="mt-1 font-mono text-lg sm:text-2xl font-bold text-amber-300">0 / 2</div>
-                <div id="kpi-sizing-rule" class="mt-1 font-mono text-xs text-slate-400">Size: 30% Eq</div>
-            </div>
-
-            <div class="rounded-2xl bg-[#0d1321] border border-slate-800/90 p-3.5 sm:p-4 panel-glow">
-                <div class="text-[11px] font-mono uppercase tracking-wider text-slate-400">Universe Scanned</div>
-                <div id="kpi-scanned" class="mt-1 font-mono text-lg sm:text-2xl font-bold text-violet-300">0</div>
-                <div id="kpi-filtered" class="mt-1 font-mono text-xs text-slate-400">Filtered: 0 • Rugs: 0</div>
-            </div>
-
-            <div class="rounded-2xl bg-[#0d1321] border border-slate-800/90 p-3.5 sm:p-4 panel-glow">
-                <div class="text-[11px] font-mono uppercase tracking-wider text-slate-400">Drawdown Guard</div>
-                <div id="kpi-drawdown" class="mt-1 font-mono text-lg sm:text-2xl font-bold text-emerald-400">0.0%</div>
-                <div class="mt-1 font-mono text-xs text-slate-400">Max Limit: -30.0%</div>
-            </div>
-        </section>
-
-        <!-- 6-Agent Pipeline Cards -->
-        <section>
-            <div class="flex flex-wrap items-center justify-between gap-2 mb-2.5">
-                <h2 class="text-xs font-mono uppercase tracking-wider text-slate-400">Server Agent Pipeline (6 Agents)</h2>
-                <span class="text-[11px] font-mono text-slate-500">Gate: &ge;2 Signals + BuyRatio &ge;68% + 1h &gt;0% + RugCheck Fail-Closed</span>
-            </div>
-            <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-3">
-                <!-- Agent 1: Scanner -->
-                <div class="rounded-2xl bg-[#0d1321] border border-slate-800/90 p-3.5 panel-glow">
-                    <div class="flex items-center justify-between">
-                        <span class="font-mono text-xs font-bold text-cyan-300">1. SCANNER</span>
-                        <span class="rounded-full bg-cyan-500/15 px-2 py-0.5 font-mono text-[10px] text-cyan-300">15s POLL</span>
-                    </div>
-                    <p id="agent-status-scanner" class="mt-2 font-mono text-xs text-slate-200 min-h-[2.25rem]">Sincronizzazione...</p>
-                    <p class="mt-1.5 text-[11px] text-slate-400 leading-snug">BuyRatio &ge;68%, 1h &gt;0% (anti-knife), &ge;2 segnali DexScreener.</p>
-                </div>
-
-                <!-- Agent 2: Rug Check -->
-                <div class="rounded-2xl bg-[#0d1321] border border-slate-800/90 p-3.5 panel-glow">
-                    <div class="flex items-center justify-between">
-                        <span class="font-mono text-xs font-bold text-emerald-300">2. RUG CHECK</span>
-                        <span class="rounded-full bg-emerald-500/15 px-2 py-0.5 font-mono text-[10px] text-emerald-300">FAIL-CLOSED</span>
-                    </div>
-                    <p id="agent-status-rug" class="mt-2 font-mono text-xs text-slate-200 min-h-[2.25rem]">Verifica RugCheck.xyz</p>
-                    <p class="mt-1.5 text-[11px] text-slate-400 leading-snug">Zero fallback ciechi: se API in errore o timeout, scarta sempre.</p>
-                </div>
-
-                <!-- Agent 3: Sizer -->
-                <div class="rounded-2xl bg-[#0d1321] border border-slate-800/90 p-3.5 panel-glow">
-                    <div class="flex items-center justify-between">
-                        <span class="font-mono text-xs font-bold text-amber-300">3. SIZER</span>
-                        <span class="rounded-full bg-amber-500/15 px-2 py-0.5 font-mono text-[10px] text-amber-300">30% EQ</span>
-                    </div>
-                    <p id="agent-status-sizer" class="mt-2 font-mono text-xs text-slate-200 min-h-[2.25rem]">Compounding attivo</p>
-                    <p class="mt-1.5 text-[11px] text-slate-400 leading-snug">Max 2 posizioni; dimezza size a 15% dopo 2 loss consecutive.</p>
-                </div>
-
-                <!-- Agent 4: Executor -->
-                <div class="rounded-2xl bg-[#0d1321] border border-slate-800/90 p-3.5 panel-glow">
-                    <div class="flex items-center justify-between">
-                        <span class="font-mono text-xs font-bold text-violet-300">4. EXECUTOR</span>
-                        <span class="rounded-full bg-violet-500/15 px-2 py-0.5 font-mono text-[10px] text-violet-300">5s WATCH</span>
-                    </div>
-                    <p id="agent-status-executor" class="mt-2 font-mono text-xs text-slate-200 min-h-[2.25rem]">Watchdog prezzi 5s</p>
-                    <p class="mt-1.5 text-[11px] text-slate-400 leading-snug">Split 2 parti, TP 40%@2x / 30%@4x / trail -25%, Hard Stop -12%, 25m.</p>
-                </div>
-
-                <!-- Agent 5: Logger -->
-                <div class="rounded-2xl bg-[#0d1321] border border-slate-800/90 p-3.5 panel-glow">
-                    <div class="flex items-center justify-between">
-                        <span class="font-mono text-xs font-bold text-sky-300">5. LOGGER</span>
-                        <span class="rounded-full bg-sky-500/15 px-2 py-0.5 font-mono text-[10px] text-sky-300">STATE.JSON</span>
-                    </div>
-                    <p id="agent-status-logger" class="mt-2 font-mono text-xs text-slate-200 min-h-[2.25rem]">Ultimi 50 eventi salvati</p>
-                    <p class="mt-1.5 text-[11px] text-slate-400 leading-snug">Persistenza atomica su state.json + notifiche Telegram real-time.</p>
-                </div>
-
-                <!-- Agent 6: Equity -->
-                <div class="rounded-2xl bg-[#0d1321] border border-slate-800/90 p-3.5 panel-glow">
-                    <div class="flex items-center justify-between">
-                        <span class="font-mono text-xs font-bold text-fuchsia-300">6. EQUITY</span>
-                        <span class="rounded-full bg-fuchsia-500/15 px-2 py-0.5 font-mono text-[10px] text-fuchsia-300">DD -30%</span>
-                    </div>
-                    <p id="agent-status-equity" class="mt-2 font-mono text-xs text-slate-200 min-h-[2.25rem]">Curva server live</p>
-                    <p class="mt-1.5 text-[11px] text-slate-400 leading-snug">Stop automatico nuovi ingressi se drawdown &le; -30% dal picco.</p>
-                </div>
-            </div>
-        </section>
-
-        <!-- Equity Chart + Active Positions Split -->
-        <section class="grid grid-cols-1 xl:grid-cols-12 gap-4">
-            <!-- Live Equity Curve -->
-            <div class="xl:col-span-7 rounded-2xl bg-[#0d1321] border border-slate-800/90 p-4 sm:p-5 panel-glow flex flex-col">
-                <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
-                    <div>
-                        <h2 class="text-xs sm:text-sm font-mono font-bold uppercase tracking-wider text-white">SERVER EQUITY CURVE (24/7)</h2>
-                        <p class="text-[11px] text-slate-400">Progressione reale dell'equity salvata sul backend Railway</p>
-                    </div>
-                    <div id="chart-badge" class="rounded-lg bg-slate-900 border border-slate-800 px-2.5 py-1 font-mono text-xs text-emerald-400">
-                        Start: $10.00
-                    </div>
-                </div>
-                <div class="relative w-full h-56 sm:h-64 rounded-xl bg-[#070b14] border border-slate-800/80 overflow-hidden">
-                    <canvas id="equity-canvas"></canvas>
-                </div>
-            </div>
-
-            <!-- Active Positions Book -->
-            <div class="xl:col-span-5 rounded-2xl bg-[#0d1321] border border-slate-800/90 p-4 sm:p-5 panel-glow flex flex-col">
-                <div class="flex items-center justify-between mb-3">
-                    <div>
-                        <h2 class="text-xs sm:text-sm font-mono font-bold uppercase tracking-wider text-white">POSIZIONI APERTE</h2>
-                        <p class="text-[11px] text-slate-400">Controllo prezzi ogni 5s • Hard Stop -12% &amp; Ladder TP</p>
-                    </div>
-                    <span id="positions-count-badge" class="rounded-lg bg-slate-900 border border-slate-800 px-2.5 py-1 font-mono text-xs text-amber-300">
-                        0 / 2 Open
-                    </span>
-                </div>
-                <div id="active-positions-list" class="flex-1 space-y-3 overflow-y-auto max-h-64 custom-scrollbar pr-0.5">
-                    <div class="flex h-48 items-center justify-center rounded-xl border border-dashed border-slate-800 bg-slate-950/40 text-center p-4">
-                        <div>
-                            <p class="font-mono text-xs text-slate-400">Nessuna posizione aperta sul server</p>
-                            <p class="mt-1 text-[11px] text-slate-500">In attesa di candidati idonei (BuyRatio &ge;68%, 1h &gt;0%, RugCheck PASS)</p>
-                        </div>
-                    </div>
-                </div>
-            </div>
-        </section>
-
-        <!-- Recent Closed Trades -->
-        <section id="closed-trades-section" class="hidden rounded-2xl bg-[#0d1321] border border-slate-800/90 p-4 sm:p-5 panel-glow">
-            <div class="flex items-center justify-between mb-3">
-                <div>
-                    <h2 class="text-xs sm:text-sm font-mono font-bold uppercase tracking-wider text-white">ULTIMI TRADE CHIUSI</h2>
-                    <p class="text-[11px] text-slate-400">Storico delle chiusure recenti registrate dal bot</p>
-                </div>
-                <span id="closed-summary-badge" class="rounded-lg bg-slate-900 border border-slate-800 px-2.5 py-1 font-mono text-xs text-slate-300">
-                    0 chiusi
-                </span>
-            </div>
-            <div id="closed-trades-grid" class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3"></div>
-        </section>
-
-        <!-- Full Audit Logger (Last 50 events from /api/state) -->
-        <section class="rounded-2xl bg-[#0d1321] border border-slate-800/90 p-4 sm:p-5 panel-glow">
-            <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 mb-3.5">
-                <div>
-                    <h2 class="text-xs sm:text-sm font-mono font-bold uppercase tracking-wider text-white">SERVER DECISION &amp; FILTER LOG (ULTIMI 50 EVENTI)</h2>
-                    <p class="text-[11px] text-slate-400">Log sincronizzato da /api/state — ENTER, EXIT, FILTERED e SYSTEM</p>
-                </div>
-
-                <div class="flex flex-wrap items-center gap-1.5 font-mono text-xs">
-                    <button id="filter-ALL" type="button" onclick="setLogFilter('ALL')" class="rounded-lg bg-slate-700 text-white px-2.5 py-1 font-semibold cursor-pointer">ALL</button>
-                    <button id="filter-ENTER" type="button" onclick="setLogFilter('ENTER')" class="rounded-lg bg-slate-900 text-slate-400 hover:text-emerald-300 px-2.5 py-1 cursor-pointer">ENTER</button>
-                    <button id="filter-EXIT" type="button" onclick="setLogFilter('EXIT')" class="rounded-lg bg-slate-900 text-slate-400 hover:text-cyan-300 px-2.5 py-1 cursor-pointer">EXIT</button>
-                    <button id="filter-FILTERED" type="button" onclick="setLogFilter('FILTERED')" class="rounded-lg bg-slate-900 text-slate-400 hover:text-amber-300 px-2.5 py-1 cursor-pointer">FILTERED</button>
-                    <button id="filter-SYSTEM" type="button" onclick="setLogFilter('SYSTEM')" class="rounded-lg bg-slate-900 text-slate-400 hover:text-violet-300 px-2.5 py-1 cursor-pointer">SYSTEM</button>
-                </div>
-            </div>
-
-            <div id="log-container" class="space-y-1.5 max-h-[440px] overflow-y-auto custom-scrollbar pr-1 font-mono text-xs">
-                <div class="py-8 text-center text-slate-500">Connessione a /api/state in corso...</div>
-            </div>
-        </section>
-    </main>
-
-    <script>
-        'use strict';
-
-        let serverData = null;
-        let logFilter = 'ALL';
-        let syncSecondsLeft = 5;
-        let isFetching = false;
-
-        function formatMoney(num) {
-            const safe = Number.isFinite(Number(num)) ? Number(num) : 0;
-            const sign = safe < 0 ? '-' : '';
-            return `${sign}$${Math.abs(safe).toFixed(2)}`;
-        }
-
-        function formatSignedMoney(num) {
-            const safe = Number.isFinite(Number(num)) ? Number(num) : 0;
-            const sign = safe >= 0 ? '+' : '-';
-            return `${sign}$${Math.abs(safe).toFixed(2)}`;
-        }
-
-        function formatPrice(price) {
-            const p = Number(price);
-            if (!Number.isFinite(p) || p <= 0) return '$0.000000';
-            if (p < 0.00001) return `$${p.toFixed(8)}`;
-            if (p < 0.01) return `$${p.toFixed(6)}`;
-            return `$${p.toFixed(4)}`;
-        }
-
-        function formatDuration(ms) {
-            const totalSec = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
-            const d = Math.floor(totalSec / 86400);
-            const h = Math.floor((totalSec % 86400) / 3600);
-            const m = Math.floor((totalSec % 3600) / 60);
-            const s = totalSec % 60;
-            if (d > 0) return `${d}g ${h}h ${m}m`;
-            if (h > 0) return `${h}h ${m}m`;
-            return `${m}m ${s}s`;
-        }
-
-        function escapeHtml(str) {
-            return String(str ?? '')
-                .replace(/&/g, '&amp;')
-                .replace(/</g, '&lt;')
-                .replace(/>/g, '&gt;')
-                .replace(/"/g, '&quot;');
-        }
-
-        function showAlertBanner(message) {
-            const banner = document.getElementById('alert-banner');
-            const textEl = document.getElementById('alert-banner-text');
-            if (banner && textEl) {
-                textEl.textContent = message;
-                banner.classList.remove('hidden');
-            }
-        }
-
-        function dismissAlertBanner() {
-            const banner = document.getElementById('alert-banner');
-            if (banner) banner.classList.add('hidden');
-        }
-
-        function setLogFilter(filterName) {
-            logFilter = filterName;
-            ['ALL', 'ENTER', 'EXIT', 'FILTERED', 'SYSTEM'].forEach(f => {
-                const btn = document.getElementById(`filter-${f}`);
-                if (!btn) return;
-                btn.className = f === filterName
-                    ? 'rounded-lg bg-slate-700 text-white px-2.5 py-1 font-semibold cursor-pointer'
-                    : 'rounded-lg bg-slate-900 text-slate-400 hover:text-white px-2.5 py-1 cursor-pointer';
-            });
-            renderLogs();
-        }
-
-        async function fetchServerState(manual = false) {
-            if (isFetching) return;
-            isFetching = true;
-            if (manual) syncSecondsLeft = 5;
-
-            try {
-                const res = await fetch('/api/state', { cache: 'no-store' });
-                if (!res.ok) throw new Error(`HTTP ${res.status}`);
-                const data = await res.json();
-                serverData = data;
-                renderDashboard();
-            } catch (err) {
-                const statusText = document.getElementById('sim-status-text');
-                const statusDot = document.getElementById('status-indicator');
-                if (statusText) {
-                    statusText.textContent = 'OFFLINE / RETRY';
-                    statusText.className = 'text-xs font-mono font-semibold text-rose-400 uppercase tracking-wider';
-                }
-                if (statusDot) {
-                    statusDot.className = 'w-2.5 h-2.5 rounded-full bg-rose-400 animate-pulse-dot';
-                }
-                showAlertBanner(`Errore connessione al backend (/api/state): ${err.message}`);
-            } finally {
-                isFetching = false;
-            }
-        }
-
-        async function resetServerSession() {
-            const confirmed = window.confirm('Vuoi davvero resettare la sessione sul server Railway e ripartire da $10.00?');
-            if (!confirmed) return;
-
-            try {
-                const res = await fetch('/api/reset', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' }
-                });
-                if (!res.ok) throw new Error(`HTTP ${res.status}`);
-                const payload = await res.json();
-                if (payload && payload.state) {
-                    serverData = payload.state;
-                    dismissAlertBanner();
-                    renderDashboard();
-                } else {
-                    await fetchServerState(true);
-                }
-            } catch (err) {
-                showAlertBanner(`Errore durante /api/reset: ${err.message}`);
-            }
-        }
-
-        function renderDashboard() {
-            if (!serverData) return;
-            const d = serverData;
-            const now = Number(d.serverTime) || Date.now();
-
-            const startEq = Number(d.startEquity) || 10.0;
-            const eq = Number(d.equity) || 0;
-            const cash = Number(d.cash) || 0;
-            const peak = Number(d.peakEquity) || startEq;
-            const pnl = +(eq - startEq).toFixed(2);
-            const pnlPct = startEq > 0 ? (pnl / startEq) * 100 : 0;
-            const ddPct = peak > 0 ? Math.min(0, ((eq - peak) / peak) * 100) : 0;
-
-            const wins = Number(d.wins) || 0;
-            const losses = Number(d.losses) || 0;
-            const totalClosed = wins + losses;
-            const winRate = totalClosed > 0 ? ((wins / totalClosed) * 100).toFixed(0) : '0';
-
-            const positions = Array.isArray(d.positions) ? d.positions : [];
-            const maxPos = d.config?.maxPositions || 2;
-
-            // Header status & telemetry
-            const statusText = document.getElementById('sim-status-text');
-            const statusDot = document.getElementById('status-indicator');
-            if (d.paused) {
-                statusText.textContent = 'IN PAUSA (DD)';
-                statusText.className = 'text-xs font-mono font-semibold text-rose-400 uppercase tracking-wider';
-                statusDot.className = 'w-2.5 h-2.5 rounded-full bg-rose-400 animate-pulse-dot';
-                showAlertBanner(`Bot in pausa per Drawdown Guard: ${d.pauseReason}`);
-            } else {
-                statusText.textContent = '24/7 ONLINE';
-                statusText.className = 'text-xs font-mono font-semibold text-emerald-400 uppercase tracking-wider';
-                statusDot.className = 'w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse-dot';
-            }
-
-            document.getElementById('server-uptime').textContent = d.bootAt ? formatDuration(now - d.bootAt) : '--';
-            document.getElementById('last-cycle-age').textContent = d.lastCycle?.at
-                ? `${formatDuration(now - d.lastCycle.at)} fa (${d.lastCycle.tokens || 0} tok)`
-                : 'avvio...';
-
-            // KPI Cards
-            document.getElementById('kpi-equity').textContent = formatMoney(eq);
-            const pnlEl = document.getElementById('kpi-pnl');
-            pnlEl.textContent = `${formatSignedMoney(pnl)} (${pnlPct >= 0 ? '+' : ''}${pnlPct.toFixed(1)}%)`;
-            pnlEl.className = `mt-1 font-mono text-xs ${pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}`;
-
-            document.getElementById('kpi-cash').textContent = formatMoney(cash);
-            document.getElementById('kpi-peak').textContent = `Peak: ${formatMoney(peak)}`;
-
-            document.getElementById('kpi-trades').textContent = String(totalClosed);
-            document.getElementById('kpi-winrate').textContent = `${wins}W / ${losses}L (${winRate}%)`;
-
-            document.getElementById('kpi-open-slots').textContent = `${positions.length} / ${maxPos}`;
-            document.getElementById('positions-count-badge').textContent = `${positions.length} / ${maxPos} Open`;
-            document.getElementById('kpi-sizing-rule').textContent = (Number(d.consecutiveLosses) || 0) >= 2
-                ? 'HALVED (15% / 2L)'
-                : 'Size: 30% Eq';
-
-            document.getElementById('kpi-scanned').textContent = String(d.scanned || 0);
-            document.getElementById('kpi-filtered').textContent = `Filtered: ${d.filtered || 0} • Rugs: ${d.rugBlocks || 0}`;
-
-            const ddEl = document.getElementById('kpi-drawdown');
-            ddEl.textContent = `${ddPct.toFixed(1)}%`;
-            ddEl.className = `mt-1 font-mono text-lg sm:text-2xl font-bold ${ddPct <= -20 ? 'text-rose-400' : 'text-emerald-400'}`;
-
-            document.getElementById('chart-badge').textContent = `Start: ${formatMoney(startEq)} • Now: ${formatMoney(eq)}`;
-
-            // Agent dynamic statuses
-            document.getElementById('agent-status-scanner').textContent = d.lastCycle?.at
-                ? `Ultimo scan: ${d.lastCycle.tokens || 0} token, ${d.lastCycle.cands || 0} candidati`
-                : 'In attesa primo ciclo...';
-            document.getElementById('agent-status-rug').textContent = `Rug/Skip bloccati: ${d.rugBlocks || 0} (Fail-Closed)`;
-            document.getElementById('agent-status-sizer').textContent = (Number(d.consecutiveLosses) || 0) >= 2
-                ? `Size ridotta 15% (${d.consecutiveLosses} loss seq)`
-                : `Size attiva 30% (${formatMoney(eq * 0.3)})`;
-            document.getElementById('agent-status-executor').textContent = positions.length > 0
-                ? `${positions.length} posizioni monitorate ogni 5s`
-                : 'Book vuoto — pronto a eseguire';
-            document.getElementById('agent-status-logger').textContent = `${(d.logs || []).length} eventi recenti in memoria`;
-            document.getElementById('agent-status-equity').textContent = `Equity ${formatMoney(eq)} | DD ${ddPct.toFixed(1)}%`;
-
-            renderActivePositions(positions, now);
-            renderClosedTrades(d.closed || []);
-            renderLogs();
-            drawEquityChart(d.equityHistory || [], startEq, eq);
-        }
-
-        function renderActivePositions(positions, now) {
-            const listEl = document.getElementById('active-positions-list');
-            if (!listEl) return;
-
-            if (!positions.length) {
-                listEl.innerHTML = `
-                    <div class="flex h-48 items-center justify-center rounded-xl border border-dashed border-slate-800 bg-slate-950/40 text-center p-4">
-                        <div>
-                            <p class="font-mono text-xs text-slate-400">Nessuna posizione aperta sul server</p>
-                            <p class="mt-1 text-[11px] text-slate-500">In attesa di candidati idonei (BuyRatio &ge;68%, 1h &gt;0%, RugCheck PASS)</p>
-                        </div>
-                    </div>
-                `;
-                return;
-            }
-
-            listEl.innerHTML = positions.map(pos => {
-                const currentVal = (Number(pos.tokens) || 0) * (Number(pos.currentPrice) || 0);
-                const livePnl = (Number(pos.realizedUsd) || 0) + currentVal - (Number(pos.investedUsd) || 0);
-                const mult = (Number(pos.entryPrice) || 0) > 0 ? Number(pos.currentPrice) / Number(pos.entryPrice) : 1;
-                const pnlPct = (mult - 1) * 100;
-                const ageStr = pos.openedAt ? formatDuration(now - Number(pos.openedAt)) : '--';
-
-                return `
-                    <div class="rounded-xl bg-slate-950/80 border border-slate-800 p-3.5 space-y-2">
-                        <div class="flex items-center justify-between">
-                            <div class="flex items-center gap-2">
-                                <span class="font-mono text-sm font-bold text-white">${escapeHtml(pos.ticker)}</span>
-                                <span class="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-cyan-300">${escapeHtml(pos.dex)}</span>
-                                <span class="font-mono text-[10px] text-slate-400">${ageStr}</span>
-                            </div>
-                            <span class="font-mono text-xs font-bold ${livePnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}">
-                                ${formatSignedMoney(livePnl)} (${pnlPct >= 0 ? '+' : ''}${pnlPct.toFixed(1)}%)
-                            </span>
-                        </div>
-                        <div class="grid grid-cols-3 gap-2 font-mono text-[11px] text-slate-300">
-                            <div>Entry: <span class="text-white">${formatPrice(pos.entryPrice)}</span></div>
-                            <div>Mark: <span class="text-white">${formatPrice(pos.currentPrice)}</span></div>
-                            <div>Mult: <span class="text-amber-300">${mult.toFixed(2)}x</span></div>
-                        </div>
-                        <div class="flex flex-wrap items-center justify-between gap-1 text-[10px] font-mono text-slate-400 pt-1 border-t border-slate-800/80">
-                            <span>Inv: ${formatMoney(pos.investedUsd)} / ${formatMoney(pos.plannedUsd)}</span>
-                            <span>TP1(2x): ${pos.tp1 ? '✓' : '•'} • TP2(4x): ${pos.tp2 ? '✓' : '•'}</span>
-                            <span>Stop -12% / 25m</span>
-                        </div>
-                    </div>
-                `;
-            }).join('');
-        }
-
-        function renderClosedTrades(closedList) {
-            const sec = document.getElementById('closed-trades-section');
-            const grid = document.getElementById('closed-trades-grid');
-            const badge = document.getElementById('closed-summary-badge');
-            if (!sec || !grid || !badge) return;
-
-            if (!Array.isArray(closedList) || closedList.length === 0) {
-                sec.classList.add('hidden');
-                return;
-            }
-
-            sec.classList.remove('hidden');
-            badge.textContent = `${closedList.length} chiusi`;
-            const recent = closedList.slice(-8).reverse();
-
-            grid.innerHTML = recent.map(t => {
-                const net = Number(t.net) || 0;
-                const pnlPct = Number(t.pnlPct) || 0;
-                return `
-                    <div class="rounded-xl bg-slate-950/75 border border-slate-800 p-3 flex flex-col justify-between gap-1.5">
-                        <div class="flex items-center justify-between">
-                            <span class="font-mono text-xs font-bold text-white">${escapeHtml(t.ticker)}</span>
-                            <span class="font-mono text-xs font-bold ${net >= 0 ? 'text-emerald-400' : 'text-rose-400'}">
-                                ${formatSignedMoney(net)} (${pnlPct >= 0 ? '+' : ''}${pnlPct.toFixed(1)}%)
-                            </span>
-                        </div>
-                        <div class="font-mono text-[10px] text-slate-400 truncate">${escapeHtml(t.reason)}</div>
-                    </div>
-                `;
-            }).join('');
-        }
-
-        function renderLogs() {
-            const container = document.getElementById('log-container');
-            if (!container) return;
-
-            const logs = Array.isArray(serverData?.logs) ? serverData.logs : [];
-            const filtered = logFilter === 'ALL'
-                ? logs
-                : logs.filter(item => item.type === logFilter);
-
-            if (!filtered.length) {
-                container.innerHTML = `<div class="py-8 text-center text-slate-500">Nessun log trovato per il filtro "${escapeHtml(logFilter)}".</div>`;
-                return;
-            }
-
-            container.innerHTML = filtered.slice(0, 50).map(item => {
-                let badgeClass = 'bg-slate-800 text-slate-300 border-slate-700';
-                if (item.type === 'ENTER') badgeClass = 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30';
-                else if (item.type === 'EXIT') badgeClass = 'bg-cyan-500/15 text-cyan-300 border-cyan-500/30';
-                else if (item.type === 'FILTERED') badgeClass = 'bg-amber-500/15 text-amber-300 border-amber-500/30';
-                else if (item.type === 'SYSTEM') badgeClass = 'bg-violet-500/15 text-violet-300 border-violet-500/30';
-
-                return `
-                    <div class="rounded-lg bg-slate-950/65 border border-slate-800/70 px-3 py-2 flex flex-col sm:flex-row sm:items-start gap-1.5 sm:gap-2.5">
-                        <div class="flex items-center gap-2 shrink-0">
-                            <span class="text-slate-500">[${escapeHtml(item.time)}]</span>
-                            <span class="rounded border px-1.5 py-0.5 text-[10px] font-semibold ${badgeClass}">${escapeHtml(item.type)}</span>
-                            <span class="font-bold text-white">${escapeHtml(item.ticker)}</span>
-                        </div>
-                        <div class="min-w-0 flex-1">
-                            <div class="text-slate-200 break-words">${escapeHtml(item.reason)}</div>
-                            ${item.details ? `<div class="text-[11px] text-slate-400 mt-0.5 break-words">${escapeHtml(item.details)}</div>` : ''}
-                        </div>
-                    </div>
-                `;
-            }).join('');
-        }
-
-        function drawEquityChart(history, startEq, currentEq) {
-            const canvas = document.getElementById('equity-canvas');
-            if (!canvas || !canvas.parentElement) return;
-
-            const rect = canvas.parentElement.getBoundingClientRect();
-            const width = Math.max(240, Math.floor(rect.width));
-            const height = Math.max(160, Math.floor(rect.height));
-            const dpr = window.devicePixelRatio || 1;
-
-            if (canvas.width !== width * dpr || canvas.height !== height * dpr) {
-                canvas.width = width * dpr;
-                canvas.height = height * dpr;
-            }
-
-            const ctx = canvas.getContext('2d');
-            if (!ctx) return;
-            ctx.save();
-            ctx.scale(dpr, dpr);
-            ctx.clearRect(0, 0, width, height);
-
-            const pts = Array.isArray(history) && history.length > 1
-                ? history
-                : [{ time: 'Start', equity: startEq }, { time: 'Now', equity: currentEq }];
-
-            const values = pts.map(p => Number(p.equity) || startEq);
-            values.push(startEq);
-            let minVal = Math.min(...values);
-            let maxVal = Math.max(...values);
-            if (Math.abs(maxVal - minVal) < 0.25) {
-                minVal -= 0.5;
-                maxVal += 0.5;
-            }
-
-            const padTop = 20;
-            const padBottom = 26;
-            const padLeft = 56;
-            const padRight = 16;
-            const plotW = Math.max(20, width - padLeft - padRight);
-            const plotH = Math.max(20, height - padTop - padBottom);
-
-            ctx.strokeStyle = 'rgba(30, 41, 59, 0.7)';
-            ctx.lineWidth = 1;
-            ctx.font = "10px 'JetBrains Mono', monospace";
-            ctx.fillStyle = '#64748b';
-            ctx.textAlign = 'right';
-
-            for (let i = 0; i <= 4; i++) {
-                const ratio = i / 4;
-                const y = padTop + plotH * (1 - ratio);
-                const val = minVal + (maxVal - minVal) * ratio;
-                ctx.beginPath();
-                ctx.moveTo(padLeft, y);
-                ctx.lineTo(width - padRight, y);
-                ctx.stroke();
-                ctx.fillText(`$${val.toFixed(2)}`, padLeft - 8, y + 3);
-            }
-
-            const baseY = padTop + plotH * (1 - (startEq - minVal) / (maxVal - minVal));
-            ctx.save();
-            ctx.setLineDash([4, 4]);
-            ctx.strokeStyle = 'rgba(148, 163, 184, 0.35)';
-            ctx.beginPath();
-            ctx.moveTo(padLeft, baseY);
-            ctx.lineTo(width - padRight, baseY);
-            ctx.stroke();
-            ctx.restore();
-
-            const coords = pts.map((pt, idx) => {
-                const x = padLeft + (pts.length === 1 ? plotW / 2 : (idx / (pts.length - 1)) * plotW);
-                const y = padTop + plotH * (1 - ((Number(pt.equity) || startEq) - minVal) / (maxVal - minVal));
-                return { x, y };
-            });
-
-            const isPositive = currentEq >= startEq;
-            const strokeColor = isPositive ? '#34d399' : '#fb7185';
-            const fillColor = isPositive ? 'rgba(52, 211, 153, 0.14)' : 'rgba(251, 113, 133, 0.14)';
-
-            ctx.beginPath();
-            coords.forEach((c, i) => {
-                if (i === 0) ctx.moveTo(c.x, c.y);
-                else ctx.lineTo(c.x, c.y);
-            });
-            ctx.strokeStyle = strokeColor;
-            ctx.lineWidth = 2.2;
-            ctx.stroke();
-
-            ctx.lineTo(coords[coords.length - 1].x, padTop + plotH);
-            ctx.lineTo(coords[0].x, padTop + plotH);
-            ctx.closePath();
-            ctx.fillStyle = fillColor;
-            ctx.fill();
-
-            ctx.fillStyle = '#64748b';
-            ctx.textAlign = 'left';
-            ctx.fillText(String(pts[0].time || ''), padLeft, height - 8);
-            ctx.textAlign = 'right';
-            ctx.fillText(String(pts[pts.length - 1].time || ''), width - padRight, height - 8);
-
-            ctx.restore();
-        }
-
-        // Loop sincronizzazione ogni 5 secondi con /api/state
-        function startSyncLoop() {
-            fetchServerState(true);
-            setInterval(() => {
-                syncSecondsLeft -= 1;
-                if (syncSecondsLeft <= 0) {
-                    syncSecondsLeft = 5;
-                    fetchServerState(false);
-                }
-                const cdEl = document.getElementById('sync-countdown');
-                if (cdEl) cdEl.textContent = `${syncSecondsLeft}s`;
-            }, 1000);
-        }
-
-        window.addEventListener('resize', () => {
-            if (serverData) {
-                drawEquityChart(serverData.equityHistory || [], Number(serverData.startEquity) || 10, Number(serverData.equity) || 10);
-            }
-        });
-
-        if (document.readyState === 'loading') {
-            window.addEventListener('DOMContentLoaded', startSyncLoop);
-        } else {
-            startSyncLoop();
-        }
-    </script>
-</body>
-</html>
-```
-
----
-
-### Riepilogo delle modifiche implementate
-
-1. **Server App + API + PWA (`index.js`):**
-   - `GET /` e `GET /index.html` servono direttamente la dashboard HTML dalla root del progetto.
-   - `GET /manifest.json` serve un manifest PWA completo (`"display": "standalone"`, `"theme_color": "#0b0f19"`, `"background_color": "#0b0f19"`, `"name": "Gemini Bot"`).
-   - `GET /api/state` espone con header CORS tutti i metriche richieste (`equity`, `cash`, `peakEquity`, `startEquity`, `positions`, `closed`, `wins`, `losses`, `consecutiveLosses`, `scanned`, `filtered`, `rugBlocks`, `paused`, `pauseReason`, `lastCycle`, `bootAt`, `equityHistory` e gli ultimi `50` `logs` persistiti in `state.json`).
-   - `POST /api/reset` consente il reset remoto della sessione dalla web app (oltre a `/reset` su Telegram).
-2. **Sicurezza & Filtri (`index.js`):**
-   - **RugCheck Fail-Closed:** `fallbackRug` è stato rimosso; qualsiasi errore HTTP, timeout o pausa API restituisce `{ pass: false }` (`SKIP`) bloccando l'ingresso.
-   - **Anti-Falling-Knife:** `minBuyRatio: 0.68`, `minSignals: 2` e controllo esplicito `m.ch1 > 0`.
-   - **Watchdog Prezzi 5s:** Aggiunto `priceWatchLoop` dedicato ogni `5000` ms per monitorare i prezzi delle posizioni aperte e far scattare tempestivamente l'Hard Stop `-12%` e i Take Profit, separato dallo `scanLoop` da `15000` ms.
-3. **Frontend PWA Pure Sync (`index.html`):**
-   - Rimosse tutte le simulazioni locali e chiamate dirette a DexScreener/RugCheck dal browser: interroga esclusivamente `GET /api/state` ogni `5` secondi ed è installabile su iOS/Android come Web App standalone.
-```
