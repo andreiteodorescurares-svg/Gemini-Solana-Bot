@@ -1,11 +1,13 @@
 {
-  "name": "gemini-solana-bot-247",
+  "name": "gemini-bot",
   "version": "1.0.0",
+  "description": "Gemini Bot - paper trading su Solana con dashboard PWA",
   "main": "index.js",
   "scripts": {
     "start": "node index.js"
   },
   "engines": {
-    "node": ">=18.0.0"
-  }
+    "node": ">=18"
+  },
+  "private": true
 }
