@@ -19,7 +19,6 @@ const FEE_NETWORK_USD = parseFloat(process.env.FEE_NETWORK_USD || '0.005');
 const FEE_SWAP_PCT = parseFloat(process.env.FEE_SWAP_PCT || '0.25');
 const SCAN_INTERVAL_MS = parseInt(process.env.SCAN_INTERVAL_MS || '15000', 10);
 
-// Opzionali: Notifiche e comandi Telegram
 const TG_BOT_TOKEN = (process.env.TG_BOT_TOKEN || '').trim();
 const TG_CHAT_ID = (process.env.TG_CHAT_ID || '').trim();
 
@@ -31,7 +30,7 @@ const INSTANCE_ID = crypto.randomBytes(3).toString('hex').toUpperCase();
 const START_TIME = Date.now();
 
 // ============================================================================
-// PERSISTENZA DELLO STATO E INIZIALIZZAZIONE
+// PERSISTENZA DELLO STATO E FUNZIONI HELPER
 // ============================================================================
 function ensureDataDir() {
   try {
@@ -85,6 +84,66 @@ function createInitialState() {
 
 let state = createInitialState();
 
+function addLog(message) {
+  const now = Date.now();
+  state.logs.unshift({ t: now, m: String(message) });
+  if (state.logs.length > 100) {
+    state.logs.length = 100;
+  }
+  const tag = String(message).split(' ')[0];
+  state.agents.logger = 'Ultimo: ' + tag + ' (' + new Date(now).toISOString().slice(11, 19) + ')';
+}
+
+function calcUnrealizedPnl() {
+  let sum = 0;
+  for (let i = 0; i < state.openPositions.length; i++) {
+    sum += Number(state.openPositions[i].pnlUsd || 0);
+  }
+  return sum;
+}
+
+function calcOpenPositionsValue() {
+  let sum = 0;
+  for (let i = 0; i < state.openPositions.length; i++) {
+    sum += Number(state.openPositions[i].currentValueUsd || 0);
+  }
+  return sum;
+}
+
+function calcTotalEquity() {
+  const eq = Number(state.availableCash || 0) + calcOpenPositionsValue();
+  return Number.isFinite(eq) ? eq : Number(state.startEquity || START_EQUITY);
+}
+
+function recordEquityPoint() {
+  const now = Date.now();
+  const eq = Number(calcTotalEquity().toFixed(4));
+  if (eq > state.peakEquity) {
+    state.peakEquity = eq;
+  }
+  const pnlPct = state.startEquity > 0 ? ((eq - state.startEquity) / state.startEquity) * 100 : 0;
+  state.agents.equity = '$' + eq.toFixed(2) + ' (' + (pnlPct >= 0 ? '+' : '') + pnlPct.toFixed(1) + '%)';
+
+  const lastPt = state.equityHistory[state.equityHistory.length - 1];
+  if (!lastPt || Math.abs(lastPt.equity - eq) >= 0.01 || (now - lastPt.t) >= 30000) {
+    state.equityHistory.push({ t: now, equity: eq });
+    if (state.equityHistory.length > 300) {
+      state.equityHistory.shift();
+    }
+  }
+}
+
+function saveState() {
+  ensureDataDir();
+  try {
+    const tmpFile = STATE_FILE + '.tmp';
+    fs.writeFileSync(tmpFile, JSON.stringify(state, null, 2), 'utf8');
+    fs.renameSync(tmpFile, STATE_FILE);
+  } catch (err) {
+    console.error('[STORAGE] Errore salvataggio stato:', err.message);
+  }
+}
+
 function loadState() {
   ensureDataDir();
   try {
@@ -92,6 +151,56 @@ function loadState() {
       const raw = fs.readFileSync(STATE_FILE, 'utf8');
       const parsed = JSON.parse(raw);
       if (parsed && typeof parsed.availableCash === 'number') {
+        const base = createInitialState();
+        state = Object.assign({}, base, parsed, {
+          stats: Object.assign({}, base.stats, parsed.stats || {}),
+          agents: Object.assign({}, base.agents, parsed.agents || {}),
+          openPositions: Array.isArray(parsed.openPositions) ? parsed.openPositions : [],
+          closedTrades: Array.isArray(parsed.closedTrades) ? parsed.closedTrades : [],
+          equityHistory: Array.isArray(parsed.equityHistory) && parsed.equityHistory.length > 0
+            ? parsed.equityHistory
+            : base.equityHistory,
+          logs: Array.isArray(parsed.logs) && parsed.logs.length > 0
+            ? parsed.logs
+            : base.logs,
+          seenMints: parsed.seenMints && typeof parsed.seenMints === 'object' ? parsed.seenMints : {}
+        });
+        addLog('SYSTEM Ripristinato stato da disco (' + state.openPositions.length + ' posizioni aperte)');
+      }
+    } else {
+      saveState();
+    }
+  } catch (err) {
+    console.error('[STORAGE] Errore caricamento stato, uso stato iniziale:', err.message);
+    state = createInitialState();
+    saveState();
+  }
+}
+
+async function fetchJson(url, timeoutMs) {
+  const limit = timeoutMs || 8000;
+  const controller = new AbortController();
+  const timer = setTimeout(function () { controller.abort(); }, limit);
+  try {
+    const res = await fetch(url, {
+      signal: controller.signal,
+      headers: {
+        'Accept': 'application/json',
+        'User-Agent': 'GeminiBot/1.0'
+      }
+    });
+    if (!res.ok) {
+      throw new Error('HTTP ' + res.status);
+    }
+    return await res.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// ============================================================================
+// INTEGRAZIONE TELEGRAM (NOTIFICHE E COMANDI)
+// ============================================================================
 async function sendTelegramMessage(text, targetChatId) {
   const chatId = targetChatId || TG_CHAT_ID;
   if (!TG_BOT_TOKEN || !chatId) return;
@@ -101,7 +210,7 @@ async function sendTelegramMessage(text, targetChatId) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         chat_id: chatId,
-        text: text.slice(0, 4000)
+        text: String(text).slice(0, 4000)
       })
     });
   } catch (err) {
@@ -120,7 +229,8 @@ async function pollTelegramCommands() {
     const data = await fetchJson(url, 5000);
     if (!data || !data.ok || !Array.isArray(data.result)) return;
 
-    for (const upd of data.result) {
+    for (let i = 0; i < data.result.length; i++) {
+      const upd = data.result[i];
       if (upd.update_id > tgLastUpdateId) {
         tgLastUpdateId = upd.update_id;
       }
@@ -162,7 +272,7 @@ async function pollTelegramCommands() {
           await sendTelegramMessage('Nessuna posizione aperta al momento.', senderId);
         } else {
           const lines = state.openPositions.map(function (p) {
-            return '- ' + p.ticker + ' (' + p.mult.toFixed(2) + 'x): ' + (p.pnlUsd >= 0 ? '+' : '') + '$' + p.pnlUsd.toFixed(2) + ' (' + p.pnlPct.toFixed(1) + '%)';
+            return '- ' + p.ticker + ' (' + Number(p.mult || 1).toFixed(2) + 'x): ' + (p.pnlUsd >= 0 ? '+' : '') + '$' + Number(p.pnlUsd || 0).toFixed(2) + ' (' + Number(p.pnlPct || 0).toFixed(1) + '%)';
           });
           await sendTelegramMessage('POSIZIONI APERTE:\n' + lines.join('\n'), senderId);
         }
@@ -206,8 +316,9 @@ async function runScannerAgent() {
 
     const now = Date.now();
     const solMints = [];
-    for (const item of profiles) {
-      if (item.chainId === 'solana' && item.tokenAddress) {
+    for (let i = 0; i < profiles.length; i++) {
+      const item = profiles[i];
+      if (item && item.chainId === 'solana' && item.tokenAddress) {
         const lastSeen = state.seenMints[item.tokenAddress] || 0;
         if (now - lastSeen > 30 * 60 * 1000) {
           solMints.push(item.tokenAddress);
@@ -222,11 +333,12 @@ async function runScannerAgent() {
     }
 
     const pairsData = await fetchJson('https://api.dexscreener.com/latest/dex/tokens/' + solMints.join(','));
-    const pairs = Array.isArray(pairsData.pairs) ? pairsData.pairs : [];
+    const pairs = pairsData && Array.isArray(pairsData.pairs) ? pairsData.pairs : [];
 
     const bestPairs = new Map();
-    for (const p of pairs) {
-      if (p.chainId !== 'solana' || !p.baseToken || !p.baseToken.address) continue;
+    for (let i = 0; i < pairs.length; i++) {
+      const p = pairs[i];
+      if (!p || p.chainId !== 'solana' || !p.baseToken || !p.baseToken.address) continue;
       const addr = p.baseToken.address;
       const liq = Number((p.liquidity && p.liquidity.usd) || 0);
       if (!bestPairs.has(addr) || liq > Number((bestPairs.get(addr).liquidity && bestPairs.get(addr).liquidity.usd) || 0)) {
@@ -257,7 +369,7 @@ async function runScannerAgent() {
       if (vol5m >= 2000) signals++;
       if (priceChange5m > 2) signals++;
 
-      if (priceUsd <= 0 || signals < 2 || buyRatio < 70 || totalTx < 5) {
+      if (!Number.isFinite(priceUsd) || priceUsd <= 0 || signals < 2 || buyRatio < 70 || totalTx < 5) {
         state.stats.filtered++;
         addLog('FILTERED ' + ticker + ' scartato (sig: ' + signals + '/3, buyRatio: ' + buyRatio.toFixed(0) + '%, liq: $' + Math.round(liqUsd) + ')');
         continue;
@@ -287,9 +399,9 @@ async function runRugCheckAgent(candidate) {
   state.agents.rug = 'Analisi ' + candidate.ticker + '...';
   try {
     const report = await fetchJson('https://api.rugcheck.xyz/v1/tokens/' + candidate.mint + '/report/summary', 6000);
-    const score = Number(report.score || 0);
-    const risks = Array.isArray(report.risks) ? report.risks : [];
-    const hasDanger = risks.some(function (r) { return String(r.level || '').toLowerCase() === 'danger'; });
+    const score = Number((report && report.score) || 0);
+    const risks = report && Array.isArray(report.risks) ? report.risks : [];
+    const hasDanger = risks.some(function (r) { return r && String(r.level || '').toLowerCase() === 'danger'; });
 
     if (hasDanger || score > 2500) {
       state.stats.rugBlocks++;
@@ -446,15 +558,19 @@ async function updateOpenPositions() {
   try {
     const mints = state.openPositions.map(function (p) { return p.mint; }).join(',');
     const data = await fetchJson('https://api.dexscreener.com/latest/dex/tokens/' + mints);
-    const pairs = Array.isArray(data.pairs) ? data.pairs : [];
+    const pairs = data && Array.isArray(data.pairs) ? data.pairs : [];
 
     const priceMap = new Map();
-    for (const p of pairs) {
-      if (p.chainId === 'solana' && p.baseToken && p.baseToken.address && p.priceUsd) {
+    for (let i = 0; i < pairs.length; i++) {
+      const p = pairs[i];
+      if (p && p.chainId === 'solana' && p.baseToken && p.baseToken.address && p.priceUsd) {
         const addr = p.baseToken.address;
         const liq = Number((p.liquidity && p.liquidity.usd) || 0);
-        if (!priceMap.has(addr) || liq > priceMap.get(addr).liq) {
-          priceMap.set(addr, { price: parseFloat(p.priceUsd), liq: liq });
+        const parsedPrice = parseFloat(p.priceUsd);
+        if (Number.isFinite(parsedPrice) && parsedPrice > 0) {
+          if (!priceMap.has(addr) || liq > priceMap.get(addr).liq) {
+            priceMap.set(addr, { price: parsedPrice, liq: liq });
+          }
         }
       }
     }
@@ -530,7 +646,8 @@ async function tradingTick() {
 
     if (state.status === 'ACTIVE' && state.openPositions.length < MAX_POSITIONS) {
       const candidates = await runScannerAgent();
-      for (const cand of candidates) {
+      for (let i = 0; i < candidates.length; i++) {
+        const cand = candidates[i];
         if (state.openPositions.length >= MAX_POSITIONS) break;
         if (state.openPositions.some(function (p) { return p.mint === cand.mint; })) continue;
 
@@ -541,7 +658,7 @@ async function tradingTick() {
         if (sizeUsd <= 0) break;
 
         openPosition(cand, sizeUsd);
-    sendTelegramMessage('ENTER ' + cand.ticker + '\nSize: $' + sizeUsd.toFixed(2) + ' @ $' + cand.priceUsd.toFixed(6) + '\nBuy Ratio: ' + cand.buyRatio.toFixed(0) + '%');
+        sendTelegramMessage('ENTER ' + cand.ticker + '\nSize: $' + sizeUsd.toFixed(2) + ' @ $' + cand.priceUsd.toFixed(6) + '\nBuy Ratio: ' + cand.buyRatio.toFixed(0) + '%');
       }
     } else if (state.status === 'ACTIVE') {
       state.agents.scanner = 'Slot pieni (' + state.openPositions.length + '/' + MAX_POSITIONS + ') - Monitoraggio';
