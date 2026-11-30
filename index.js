@@ -11,7 +11,7 @@ const zlib = require('zlib');
 // ============================================================================
 const PORT = parseInt(process.env.PORT || '3000', 10);
 const DASHBOARD_TOKEN = (process.env.DASHBOARD_TOKEN || '').trim();
-const START_EQUITY = parseFloat(process.env.START_EQUITY || '100');
+const START_EQUITY = parseFloat(process.env.START_EQUITY || '40');
 const MAX_POSITIONS = parseInt(process.env.MAX_POSITIONS || '2', 10);
 const SIZE_PCT = parseFloat(process.env.SIZE_PCT || '0.30');
 const DD_STOP_PCT = parseFloat(process.env.DD_STOP_PCT || '30');
@@ -19,7 +19,7 @@ const FEE_NETWORK_USD = parseFloat(process.env.FEE_NETWORK_USD || '0.005');
 const FEE_SWAP_PCT = parseFloat(process.env.FEE_SWAP_PCT || '0.25');
 const SCAN_INTERVAL_MS = parseInt(process.env.SCAN_INTERVAL_MS || '15000', 10);
 
-// Opzionali: Notifiche Telegram per backup e alert
+// Opzionali: Notifiche e comandi Telegram
 const TG_BOT_TOKEN = (process.env.TG_BOT_TOKEN || '').trim();
 const TG_CHAT_ID = (process.env.TG_CHAT_ID || '').trim();
 
@@ -92,103 +92,103 @@ function loadState() {
       const raw = fs.readFileSync(STATE_FILE, 'utf8');
       const parsed = JSON.parse(raw);
       if (parsed && typeof parsed.availableCash === 'number') {
-        state = Object.assign(createInitialState(), parsed);
-        addLog('SYSTEM Stato ripristinato da disco (Equity: $' + calcTotalEquity().toFixed(2) + ')');
-      }
-    }
-  } catch (err) {
-    console.error('[STORAGE] Errore caricamento stato, uso stato pulito:', err.message);
-  }
-}
-
-function saveState() {
-  ensureDataDir();
-  try {
-    const tmpFile = STATE_FILE + '.tmp';
-    fs.writeFileSync(tmpFile, JSON.stringify(state, null, 2), 'utf8');
-    fs.renameSync(tmpFile, STATE_FILE);
-  } catch (err) {
-    console.error('[STORAGE] Errore salvataggio stato:', err.message);
-  }
-}
-
-function addLog(msg) {
-  state.logs.unshift({ t: Date.now(), m: msg });
-  if (state.logs.length > 100) {
-    state.logs.length = 100;
-  }
-  state.agents.logger = 'Ultimo: ' + msg.split(' ')[0] + ' (' + new Date().toLocaleTimeString('it-IT') + ')';
-}
-
-// ============================================================================
-// CALCOLI FINANZIARI E METRICHE
-// ============================================================================
-function calcUnrealizedPnl() {
-  let unrealized = 0;
-  for (const pos of state.openPositions) {
-    unrealized += pos.pnlUsd;
-  }
-  return unrealized;
-}
-
-function calcTotalEquity() {
-  let lockedValue = 0;
-  for (const pos of state.openPositions) {
-    lockedValue += pos.currentValueUsd;
-  }
-  return state.availableCash + lockedValue;
-}
-
-function recordEquityPoint() {
-  const eq = calcTotalEquity();
-  if (eq > state.peakEquity) {
-    state.peakEquity = eq;
-  }
-  const now = Date.now();
-  const lastPt = state.equityHistory[state.equityHistory.length - 1];
-  if (!lastPt || now - lastPt.t >= 60000 || Math.abs(eq - lastPt.equity) >= 0.05) {
-    state.equityHistory.push({ t: now, equity: Number(eq.toFixed(4)) });
-    if (state.equityHistory.length > 300) {
-      state.equityHistory.shift();
-    }
-  }
-  const pnl = eq - state.startEquity;
-  const pnlPct = state.startEquity > 0 ? (pnl / state.startEquity) * 100 : 0;
-  state.agents.equity = '$' + eq.toFixed(2) + ' (' + (pnl >= 0 ? '+' : '') + pnlPct.toFixed(1) + '%)';
-}
-
-// ============================================================================
-// INTEGRAZIONI API ESTERNE (DEXSCREENER, RUGCHECK, TELEGRAM)
-// ============================================================================
-async function fetchJson(url, timeoutMs) {
-  const ms = timeoutMs || 7000;
-  const ctl = new AbortController();
-  const timer = setTimeout(function () { ctl.abort(); }, ms);
-  try {
-    const res = await fetch(url, {
-      signal: ctl.signal,
-      headers: { 'Accept': 'application/json', 'User-Agent': 'GeminiBot/1.0' }
-    });
-    if (!res.ok) throw new Error('HTTP ' + res.status);
-    return await res.json();
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-async function sendTelegramMessage(text) {
-  if (!TG_BOT_TOKEN || !TG_CHAT_ID) return;
+async function sendTelegramMessage(text, targetChatId) {
+  const chatId = targetChatId || TG_CHAT_ID;
+  if (!TG_BOT_TOKEN || !chatId) return;
   try {
     await fetch('https://api.telegram.org/bot' + TG_BOT_TOKEN + '/sendMessage', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        chat_id: TG_CHAT_ID,
+        chat_id: chatId,
         text: text.slice(0, 4000)
       })
     });
   } catch (err) {
     console.error('[TELEGRAM] Errore invio messaggio:', err.message);
+  }
+}
+
+let tgLastUpdateId = 0;
+let isTgPolling = false;
+
+async function pollTelegramCommands() {
+  if (!TG_BOT_TOKEN || !TG_CHAT_ID || isTgPolling) return;
+  isTgPolling = true;
+  try {
+    const url = 'https://api.telegram.org/bot' + TG_BOT_TOKEN + '/getUpdates?offset=' + (tgLastUpdateId + 1) + '&timeout=0';
+    const data = await fetchJson(url, 5000);
+    if (!data || !data.ok || !Array.isArray(data.result)) return;
+
+    for (const upd of data.result) {
+      if (upd.update_id > tgLastUpdateId) {
+        tgLastUpdateId = upd.update_id;
+      }
+      const msg = upd.message || upd.edited_message;
+      if (!msg || !msg.text || !msg.chat) continue;
+
+      const senderId = String(msg.chat.id);
+      if (senderId !== TG_CHAT_ID) continue;
+
+      const cmd = msg.text.trim().split(' ')[0].toLowerCase().split('@')[0];
+      const eq = calcTotalEquity();
+      const pnl = eq - state.startEquity;
+      const pnlPct = state.startEquity > 0 ? (pnl / state.startEquity) * 100 : 0;
+
+      if (cmd === '/start' || cmd === '/help') {
+        await sendTelegramMessage(
+          'GEMINI BOT (' + INSTANCE_ID + ')\n' +
+          'Comandi disponibili:\n' +
+          '/status - Stato generale ed Equity\n' +
+          '/posizioni - Dettaglio posizioni aperte\n' +
+          '/pausa - Sospende nuovi ingressi\n' +
+          '/riprendi - Riattiva lo scanner\n' +
+          '/reset - Azzera la sessione a $' + START_EQUITY.toFixed(2),
+          senderId
+        );
+      } else if (cmd === '/status') {
+        await sendTelegramMessage(
+          'STATO GEMINI BOT (' + INSTANCE_ID + ')\n' +
+          'Stato: ' + state.status + (state.pauseReason ? ' (' + state.pauseReason + ')' : '') + '\n' +
+          'Equity: $' + eq.toFixed(2) + ' (' + (pnl >= 0 ? '+' : '') + '$' + pnl.toFixed(2) + ' / ' + pnlPct.toFixed(1) + '%)\n' +
+          'Cassa: $' + state.availableCash.toFixed(2) + ' | Picco: $' + state.peakEquity.toFixed(2) + '\n' +
+          'Posizioni: ' + state.openPositions.length + '/' + MAX_POSITIONS + '\n' +
+          'Trade chiusi: ' + state.stats.closed + ' (' + state.stats.wins + 'W / ' + state.stats.losses + 'L)\n' +
+          'Cicli scanner: ' + state.stats.cycles,
+          senderId
+        );
+      } else if (cmd === '/posizioni') {
+        if (state.openPositions.length === 0) {
+          await sendTelegramMessage('Nessuna posizione aperta al momento.', senderId);
+        } else {
+          const lines = state.openPositions.map(function (p) {
+            return '- ' + p.ticker + ' (' + p.mult.toFixed(2) + 'x): ' + (p.pnlUsd >= 0 ? '+' : '') + '$' + p.pnlUsd.toFixed(2) + ' (' + p.pnlPct.toFixed(1) + '%)';
+          });
+          await sendTelegramMessage('POSIZIONI APERTE:\n' + lines.join('\n'), senderId);
+        }
+      } else if (cmd === '/pausa') {
+        state.status = 'PAUSED';
+        state.pauseReason = 'Pausa manuale da Telegram';
+        addLog('SYSTEM ' + state.pauseReason);
+        saveState();
+        await sendTelegramMessage('Bot messo in PAUSA. Le posizioni aperte restano comunque monitorate.', senderId);
+      } else if (cmd === '/riprendi') {
+        state.status = 'ACTIVE';
+        state.pauseReason = '';
+        addLog('SYSTEM Scanner riattivato da Telegram');
+        saveState();
+        await sendTelegramMessage('Bot RIATTIVATO. Scansione ripresa.', senderId);
+      } else if (cmd === '/reset') {
+        state = createInitialState();
+        addLog('SYSTEM Sessione resettata via Telegram.');
+        saveState();
+        await sendTelegramMessage('Sessione azzerata! Nuova equity iniziale: $' + START_EQUITY.toFixed(2), senderId);
+      }
+    }
+  } catch (err) {
+    console.error('[TELEGRAM] Errore polling comandi:', err.message);
+  } finally {
+    isTgPolling = false;
   }
 }
 
@@ -425,6 +425,7 @@ function closePartialOrFullPosition(posIndex, pctToClose, reason) {
     state.openPositions.splice(posIndex, 1);
     addLog('EXIT ' + pos.ticker + ' (' + reason + ') Netto: ' + (tradeNetPnl >= 0 ? '+' : '') + '$' + tradeNetPnl.toFixed(2) + ' (' + tradePnlPct.toFixed(1) + '%)');
     state.agents.executor = 'CHIUSO ' + pos.ticker + ': ' + reason;
+    sendTelegramMessage('EXIT ' + pos.ticker + ' (' + reason + ')\nNetto: ' + (tradeNetPnl >= 0 ? '+' : '') + '$' + tradeNetPnl.toFixed(2) + ' (' + tradePnlPct.toFixed(1) + '%)');
   } else {
     pos.costBasisRemaining *= (1 - fraction);
     pos.currentValueUsd *= (1 - fraction);
@@ -540,6 +541,7 @@ async function tradingTick() {
         if (sizeUsd <= 0) break;
 
         openPosition(cand, sizeUsd);
+    sendTelegramMessage('ENTER ' + cand.ticker + '\nSize: $' + sizeUsd.toFixed(2) + ' @ $' + cand.priceUsd.toFixed(6) + '\nBuy Ratio: ' + cand.buyRatio.toFixed(0) + '%');
       }
     } else if (state.status === 'ACTIVE') {
       state.agents.scanner = 'Slot pieni (' + state.openPositions.length + '/' + MAX_POSITIONS + ') - Monitoraggio';
@@ -794,6 +796,10 @@ server.listen(PORT, '0.0.0.0', function () {
 
   tradingTick();
   setInterval(tradingTick, SCAN_INTERVAL_MS);
+  if (TG_BOT_TOKEN && TG_CHAT_ID) {
+    pollTelegramCommands();
+    setInterval(pollTelegramCommands, 4000);
+  }
 });
 
 function gracefulShutdown(signal) {
