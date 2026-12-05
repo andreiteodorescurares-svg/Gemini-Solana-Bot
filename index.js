@@ -998,7 +998,6 @@ async function jupiterPrices(mints) {
 // Prezzo SOL/USD: serve a convertire le fee di rete (SOL) in USD. Ultimo valore noto, poi fallback.
 let solPriceUsd = 0;
 let solPriceAt = 0;
-
 function setSolPrice(p) {
   const v = num(p);
   if (v > 5 && v < 5000) {
@@ -1992,7 +1991,6 @@ async function runScannerAgent() {
     return scan;
   }
 }
-
 // ============================================================================
 // AGENTE 2: RUG CHECK INTELLIGENTE (fatali vs warning, PENDING, fail-closed sugli errori API)
 // ============================================================================
@@ -2358,4 +2356,1498 @@ function gasCheckLow() {
 
 // Addebita le fee di rete al wallet gas e ritorna il loro valore in USD
 function chargeGas(feeSol, tipSol) {
-  const total = n
+  const total = num(feeSol) + num(tipSol);
+  if (num(state.gas.sol) < total) gasTopup(Math.max(GAS_TOPUP_SOL, total), 'forzata: saldo insufficiente');
+  state.gas.sol = num(state.gas.sol) - total;
+  state.gas.spentSol = num(state.gas.spentSol) + total;
+  state.gas.tipsSol = num(state.gas.tipsSol) + num(tipSol);
+  return total * getSolUsd();
+}
+
+// ---------------------------------------------------------------------------
+// EXECUTION ADAPTER
+// ---------------------------------------------------------------------------
+// Contratto:
+//   getQuote(req)  req = { side: buy|sell, mint, ticker, midPrice, liqUsd, decimals, slippageBps,
+//                          urgent, extraSlipPct, amountUsd (buy) | amountTokens (sell) }
+//                  -> { ok, ..., execPrice, impactPct, minOut } oppure { ok: false, error }
+//   execute(quote, opts) opts = { maxAttempts, urgent, feeFn }
+//                  -> FILL { ok, status, signature, attempts, side, mint, tokens, usdGross, usdNet,
+//                            ammFeeUsd, execPrice, midPrice, slippagePct, slippageUsd, impactPct,
+//                            feeSol, tipSol, error }
+//   getBalances(mints) -> { sol, tokens: { mint: quantita } }  (usato per la riconciliazione)
+class ExecutionAdapter {
+  constructor(name) {
+    this.name = name;
+  }
+  getMode() {
+    return 'ABSTRACT';
+  }
+  async getQuote(req) {
+    throw new Error('getQuote non implementato in ' + this.name);
+  }
+  async execute(quote, opts) {
+    throw new Error('execute non implementato in ' + this.name);
+  }
+  async getBalances(mints) {
+    throw new Error('getBalances non implementato in ' + this.name);
+  }
+}
+
+// Simulazione realistica on-chain:
+//  - pool a prodotto costante: prezzo medio di acquisto = mid x (1 + 2 x importo / liquidita),
+//    prezzo medio di vendita = mid / (1 + 2 x controvalore / liquidita)
+//  - slippage avverso fisso (latenza, MEV) + jitter casuale per ogni tentativo
+//  - esito della transazione: EXPIRED (non atterrata, nessun costo), REVERTED (atterrata ma fallita:
+//    paga fee base + priority, mai il tip), SLIPPAGE_EXCEEDED (minOut non rispettato), CONFIRMED
+//  - retry automatici con fee crescenti fino a maxAttempts
+//  - quantita di token arrotondate per difetto ai decimali del token (riconciliazione esatta)
+class PaperExecutionAdapter extends ExecutionAdapter {
+  constructor(rng) {
+    super('paper');
+    this.rng = typeof rng === 'function' ? rng : Math.random;
+  }
+
+  getMode() {
+    return 'PAPER';
+  }
+
+  async getQuote(req) {
+    const mid = num(req.midPrice);
+    const liq = num(req.liqUsd);
+    const decimals = Number.isFinite(Number(req.decimals)) ? Math.floor(Number(req.decimals)) : DEFAULT_TOKEN_DECIMALS;
+    const adverse = clamp((BASE_SLIPPAGE_PCT + num(req.extraSlipPct)) / 100, 0, 0.95);
+    const feeRate = FEE_SWAP_PCT / 100;
+    const bps = num(req.slippageBps);
+    if (!(mid > 0)) return { ok: false, error: 'PREZZO_NON_VALIDO' };
+
+    if (req.side === 'buy') {
+      const spend = num(req.amountUsd);
+      if (!(spend > 0)) return { ok: false, error: 'IMPORTO_NON_VALIDO' };
+      const fee = spend * feeRate;
+      const inUsd = spend - fee;
+      const impact = liq > 0 ? IMPACT_MULT * inUsd / liq : 10;
+      const execPrice = mid * (1 + impact) * (1 + adverse);
+      const tokens = floorDec(inUsd / execPrice, decimals);
+      if (!(tokens > 0)) return { ok: false, error: 'TOKEN_ZERO' };
+      return {
+        ok: true, side: 'buy', mint: req.mint, ticker: req.ticker, decimals: decimals, urgent: !!req.urgent,
+        usdIn: spend, ammFeeUsd: fee, midPrice: mid, execPrice: execPrice,
+        impactPct: impact * 100, expectedSlippagePct: (execPrice / mid - 1) * 100,
+        tokensOut: tokens, minOut: tokens * (1 - bps / 10000), createdAt: Date.now()
+      };
+    }
+
+    if (req.side === 'sell') {
+      const tokensIn = num(req.amountTokens);
+      if (!(tokensIn > 0)) return { ok: false, error: 'IMPORTO_NON_VALIDO' };
+      const valueMid = tokensIn * mid;
+      const impact = liq > 0 ? IMPACT_MULT * valueMid / liq : 10;
+      const execPrice = mid / (1 + impact) * (1 - adverse);
+      const gross = tokensIn * execPrice;
+      const net = gross - gross * feeRate;
+      return {
+        ok: true, side: 'sell', mint: req.mint, ticker: req.ticker, decimals: decimals, urgent: !!req.urgent,
+        tokensIn: tokensIn, midPrice: mid, execPrice: execPrice,
+        impactPct: (1 - 1 / (1 + impact)) * 100, expectedSlippagePct: (1 - execPrice / mid) * 100,
+        expectedNetUsd: net, minOut: net * (1 - bps / 10000), createdAt: Date.now()
+      };
+    }
+    return { ok: false, error: 'LATO_NON_VALIDO' };
+  }
+
+  async execute(quote, opts) {
+    const o = opts || {};
+    const maxAttempts = Math.max(1, Math.floor(num(o.maxAttempts) || 1));
+    const feeFn = typeof o.feeFn === 'function' ? o.feeFn : txFeeSol;
+    const urgent = !!(o.urgent || quote.urgent);
+    const failPct = urgent ? PAPER_TX_FAIL_PCT / 3 : PAPER_TX_FAIL_PCT;
+    const jitterPct = urgent ? PAPER_FILL_JITTER_PCT / 2 : PAPER_FILL_JITTER_PCT;
+    const feeRate = FEE_SWAP_PCT / 100;
+    let feeSol = 0;
+    let attempts = 0;
+    let lastErr = 'FALLITO';
+
+    for (let a = 0; a < maxAttempts; a++) {
+      attempts++;
+      const fee = feeFn(urgent, a);
+      const roll = this.rng() * 100;
+      if (roll < failPct) {
+        lastErr = 'EXPIRED';
+        continue;
+      }
+      if (roll < failPct + PAPER_REVERT_PCT) {
+        feeSol += fee.base + fee.priority;
+        lastErr = 'REVERTED';
+        continue;
+      }
+      const jitter = this.rng() * jitterPct / 100;
+      const signature = 'PAPER' + crypto.randomBytes(12).toString('hex');
+
+      if (quote.side === 'buy') {
+        const execPrice = quote.execPrice * (1 + jitter);
+        const tokens = floorDec((quote.usdIn - quote.ammFeeUsd) / execPrice, quote.decimals);
+        if (!(tokens > 0) || tokens < quote.minOut) {
+          feeSol += fee.base + fee.priority;
+          lastErr = 'SLIPPAGE_EXCEEDED';
+          continue;
+        }
+        return {
+          ok: true, status: 'CONFIRMED', signature: signature, attempts: attempts, side: 'buy', mint: quote.mint,
+          decimals: quote.decimals, tokens: tokens, usdGross: quote.usdIn, usdNet: quote.usdIn, ammFeeUsd: quote.ammFeeUsd,
+          execPrice: execPrice, midPrice: quote.midPrice, impactPct: quote.impactPct,
+          slippagePct: (execPrice / quote.midPrice - 1) * 100,
+          // slippage in USD = valore pagato al netto della fee AMM meno il valore dei token al mid (identita esatta)
+          slippageUsd: (quote.usdIn - quote.ammFeeUsd) - tokens * quote.midPrice,
+          feeSol: feeSol + fee.base + fee.priority, tipSol: fee.tip, error: ''
+        };
+      }
+
+      const execPriceS = quote.execPrice * (1 - jitter);
+      const gross = quote.tokensIn * execPriceS;
+      const ammFee = gross * feeRate;
+      const net = gross - ammFee;
+      if (!(net >= quote.minOut)) {
+        feeSol += fee.base + fee.priority;
+        lastErr = 'SLIPPAGE_EXCEEDED';
+        continue;
+      }
+      return {
+        ok: true, status: 'CONFIRMED', signature: signature, attempts: attempts, side: 'sell', mint: quote.mint,
+        decimals: quote.decimals, tokens: quote.tokensIn, usdGross: gross, usdNet: net, ammFeeUsd: ammFee,
+        execPrice: execPriceS, midPrice: quote.midPrice, impactPct: quote.impactPct,
+        slippagePct: (1 - execPriceS / quote.midPrice) * 100,
+        slippageUsd: quote.tokensIn * quote.midPrice - gross,
+        feeSol: feeSol + fee.base + fee.priority, tipSol: fee.tip, error: ''
+      };
+    }
+
+    return {
+      ok: false, status: lastErr === 'EXPIRED' ? 'EXPIRED' : 'FAILED', signature: '', attempts: attempts, side: quote.side,
+      mint: quote.mint, decimals: quote.decimals, tokens: 0, usdGross: 0, usdNet: 0, ammFeeUsd: 0, execPrice: 0,
+      midPrice: quote.midPrice, impactPct: 0, slippagePct: 0, slippageUsd: 0, feeSol: feeSol, tipSol: 0, error: lastErr
+    };
+  }
+
+  // In paper i saldi coincidono per costruzione con lo stato: serve a verificare le invarianti
+  async getBalances(mints) {
+    const tokens = {};
+    for (let i = 0; i < mints.length; i++) {
+      let amt = 0;
+      for (let k = 0; k < state.openPositions.length; k++) {
+        if (state.openPositions[k].mint === mints[i]) amt = state.openPositions[k].tokens;
+      }
+      tokens[mints[i]] = amt;
+    }
+    return { sol: num(state.gas.sol), tokens: tokens };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// LiveSolanaExecutionAdapter - INTERFACCIA FUTURA, VOLUTAMENTE DISATTIVATA
+// Stesso contratto del PaperExecutionAdapter. Piano di implementazione (solo moduli nativi Node):
+//  getQuote : GET quote Jupiter con slippageBps, price impact e route; stessa forma dell oggetto quote.
+//  execute  : richiesta swap Jupiter con prioritizationFeeLamports; tip Jito in un bundle; la transazione
+//             serializzata si firma con crypto.sign (ed25519 nativo) usando una chiave letta da variabile
+//             ambiente (MAI nel repository); invio con sendBundle o sendTransaction; conferma con
+//             getSignatureStatuses fino a scadenza del blockhash; in caso di timeout stato EXPIRED.
+//             Il FILL riporta le quantita REALI lette dal wallet (getBalance e getTokenAccountsByOwner),
+//             cosi applyBuyFill/applySellFill riconciliano token e USD esatti senza altre modifiche.
+//  getBalances : saldo SOL e token del wallet on-chain, confrontato con state a ogni ciclo.
+// Il costruttore RIFIUTA sempre: attivarlo richiede una modifica consapevole del codice.
+// ---------------------------------------------------------------------------
+class LiveSolanaExecutionAdapter extends ExecutionAdapter {
+  constructor() {
+    super('live');
+    throw new Error('LiveSolanaExecutionAdapter disattivato: il bot funziona solo in PAPER TRADING');
+  }
+}
+
+function createExecutionAdapter() {
+  if (EXECUTION_MODE_REQUESTED !== 'paper') {
+    console.error('[SYSTEM] EXECUTION_MODE=' + EXECUTION_MODE_REQUESTED + ' RIFIUTATO: il bot resta in PAPER TRADING.');
+  }
+  return new PaperExecutionAdapter();
+}
+
+let adapter = createExecutionAdapter();
+
+// ---------------------------------------------------------------------------
+// MOTORE ORDINI (decisione -> adapter -> fill -> contabilita)
+// ---------------------------------------------------------------------------
+let entriesInFlight = 0;
+const orderLocks = new Set();
+
+function rejectExec(code, c, reason) {
+  state.funnel.execReject++;
+  bump(state.funnel.reasons, code);
+  pushReject(c.ticker, c.mint, code, reason);
+  addLog('SKIP ' + c.ticker + ' [' + code + '] ' + reason);
+}
+
+// Costi di un ordine d ingresso fallito (nessuna posizione a cui attribuirli)
+function chargeFailedEntry(fill) {
+  state.stats.failedTx++;
+  if (!(num(fill.feeSol) > 0)) return;
+  const gasUsd = chargeGas(fill.feeSol, 0);
+  state.availableCash -= gasUsd;
+  state.feesPaid += gasUsd;
+  state.stats.orphanFeesUsd = num(state.stats.orphanFeesUsd) + gasUsd;
+}
+
+// Costi di un ordine di uscita fallito: restano attribuiti alla posizione (esborso aggiuntivo)
+function chargeFailedExit(pos, fill) {
+  state.stats.failedTx++;
+  if (!(num(fill.feeSol) > 0)) return;
+  const gasUsd = chargeGas(fill.feeSol, 0);
+  state.availableCash -= gasUsd;
+  state.feesPaid += gasUsd;
+  pos.feesUsd += gasUsd;
+  pos.outlayUsd += gasUsd;
+  pos.costBasisRemaining = pos.tokensBought > 0 ? pos.outlayUsd * pos.tokens / pos.tokensBought : 0;
+  revalue(pos);
+}
+
+// INGRESSO. Ritorna la posizione aperta oppure null.
+async function executeBuy(c, sizeUsd, meta, sid) {
+  if (orderLocks.has(c.mint)) return null;
+  orderLocks.add(c.mint);
+  try {
+    // 1) gas: ingresso nel caso peggiore + rent ATA + riserva per le uscite
+    const needSol = worstCaseSol(false) + ATA_RENT_SOL + exitReserveSol();
+    if (!ensureGasFor(needSol, false)) {
+      rejectExec('GAS', c, 'saldo SOL gas libero ' + gasFreeSol().toFixed(4) + ' < ' + needSol.toFixed(4));
+      return null;
+    }
+    // 2) cassa: size + fee di rete nel caso peggiore
+    const solUsd = getSolUsd();
+    const feeReserveUsd = worstCaseSol(false) * solUsd;
+    let size = sizeUsd;
+    if (size + feeReserveUsd > state.availableCash) size = round(state.availableCash - feeReserveUsd, 2);
+    if (size < MIN_TRADE_USD) {
+      rejectExec('SIZE', c, 'cassa ' + usd(state.availableCash) + ' insufficiente');
+      return null;
+    }
+    // 3) prezzo fresco: il segnale ha qualche secondo, si rifiuta l ingresso se il prezzo e corso via
+    let mid = c.priceUsd;
+    try {
+      const fresh = await jupiterPrices([c.mint]);
+      const px = fresh.get(c.mint);
+      if (px > 0) {
+        const drift = (px / c.priceUsd - 1) * 100;
+        if (drift > ENTRY_MAX_DRIFT_UP_PCT) {
+          rejectExec('EXEC', c, 'prezzo +' + drift.toFixed(1) + '% dal segnale (> ' + ENTRY_MAX_DRIFT_UP_PCT + '%): inseguimento rifiutato');
+          return null;
+        }
+        if (drift < -ENTRY_MAX_DRIFT_DOWN_PCT) {
+          rejectExec('EXEC', c, 'prezzo ' + drift.toFixed(1) + '% dal segnale (< -' + ENTRY_MAX_DRIFT_DOWN_PCT + '%): momentum perso');
+          return null;
+        }
+        mid = px;
+      }
+    } catch (err) {
+      mid = c.priceUsd;
+    }
+    if (state.sessionId !== sid) return null;
+    if (state.openPositions.length + Math.max(0, entriesInFlight - 1) >= MAX_POSITIONS) return null;
+
+    // 4) quote
+    const quote = await adapter.getQuote({
+      side: 'buy', mint: c.mint, ticker: c.ticker, amountUsd: size, midPrice: mid, liqUsd: c.liqUsd,
+      decimals: DEFAULT_TOKEN_DECIMALS, slippageBps: ENTRY_SLIPPAGE_BPS, urgent: false
+    });
+    if (!quote.ok) {
+      rejectExec('EXEC', c, 'quote rifiutata (' + quote.error + ')');
+      return null;
+    }
+    if (quote.impactPct > MAX_ENTRY_IMPACT_PCT) {
+      rejectExec('EXEC', c, 'price impact ' + quote.impactPct.toFixed(2) + '% > ' + MAX_ENTRY_IMPACT_PCT + '%');
+      return null;
+    }
+
+    // 5) esecuzione (con retry e fee crescenti)
+    const fill = await adapter.execute(quote, { maxAttempts: EXEC_MAX_ATTEMPTS, urgent: false, feeFn: txFeeSol });
+    if (state.sessionId !== sid) {
+      addLog('SYSTEM Ordine ' + c.ticker + ' scartato: sessione cambiata durante l esecuzione');
+      return null;
+    }
+    if (!fill.ok) {
+      chargeFailedEntry(fill);
+      rejectExec('EXEC', c, 'transazione ' + fill.status + ' dopo ' + fill.attempts + ' tentativi (' + fill.error + ')');
+      return null;
+    }
+    // 6) riconciliazione: token ricevuti coerenti con la quote, poi contabilita in un blocco sincrono
+    if (!(fill.tokens > 0) || fill.tokens < quote.minOut) {
+      chargeFailedEntry(fill);
+      rejectExec('EXEC', c, 'riconciliazione fallita: token ' + fill.tokens + ' < minOut ' + quote.minOut);
+      return null;
+    }
+    const opened = applyBuyFill(c, fill, meta, mid);
+    await reconcileTokens(opened.mint, opened.tokens, opened.decimals, opened.tokensBought);
+    return opened;
+  } finally {
+    orderLocks.delete(c.mint);
+  }
+}
+
+// Riconciliazione dei token con il saldo dell adapter (in paper coincide per costruzione; in live
+// intercetta qualunque scarto tra quantita attese e quantita reali del wallet)
+async function reconcileTokens(mint, expected, decimals, tokensBought) {
+  try {
+    const bal = await adapter.getBalances([mint]);
+    const have = num(bal && bal.tokens ? bal.tokens[mint] : 0);
+    const tol = Math.max(1 / Math.pow(10, decimals), num(tokensBought) * 1e-9);
+    if (Math.abs(have - expected) > tol) {
+      state.stats.reconcileMismatch = num(state.stats.reconcileMismatch) + 1;
+      addLog('SYSTEM RECONCILE token ' + String(mint).slice(0, 6) + ': wallet ' + have + ' contro stato ' + expected);
+    }
+  } catch (err) {
+    addLog('SYSTEM RECONCILE saldo non leggibile (' + (err && err.message ? err.message : 'errore') + ')');
+  }
+}
+
+// Unico punto in cui un ingresso modifica cassa, gas, fee e crea la posizione
+function applyBuyFill(c, fill, meta, mid) {
+  const now = Date.now();
+  const gasUsd = chargeGas(fill.feeSol, fill.tipSol);
+  const sizeUsd = fill.usdGross;
+  const fees = fill.ammFeeUsd + gasUsd;
+  const outlay = sizeUsd + gasUsd;
+
+  state.availableCash -= outlay;
+  state.feesPaid += fees;
+  state.slippagePaid += fill.slippageUsd;
+
+  // rent ATA (rimborsabile) e riserva per le uscite
+  const rent = ATA_RENT_SOL;
+  const reserve = exitReserveSol();
+  if (num(state.gas.sol) < rent) gasTopup(Math.max(GAS_TOPUP_SOL, rent), 'forzata: rent ATA');
+  state.gas.sol = num(state.gas.sol) - rent;
+  state.gas.rentLockedSol = num(state.gas.rentLockedSol) + rent;
+  state.gas.reservedSol = num(state.gas.reservedSol) + reserve;
+
+  const pos = {
+    id: crypto.randomBytes(4).toString('hex'),
+    mint: c.mint,
+    ticker: c.ticker,
+    dex: c.dex,
+    entryPrice: fill.execPrice,
+    entryMid: mid,
+    currentPrice: mid,
+    tokens: fill.tokens,
+    tokensBought: fill.tokens,
+    decimals: fill.decimals,
+    sizeUsd: sizeUsd,
+    outlayUsd: outlay,
+    costBasisRemaining: outlay,
+    currentValueUsd: fill.tokens * mid,
+    realizedPartialUsd: 0,
+    remainingPct: 100,
+    mult: 1,
+    peakMult: 0,
+    pnlUsd: 0,
+    pnlPct: 0,
+    feesUsd: fees,
+    slippageUsd: fill.slippageUsd,
+    entrySlippagePct: fill.slippagePct,
+    entryLiqUsd: c.liqUsd,
+    liqUsd: c.liqUsd,
+    lastLiqAt: now,
+    lastPriceAt: now,
+    priceSource: 'dexscreener',
+    tp1: false,
+    tp2: false,
+    tp3: false,
+    openedAt: now,
+    entryScore: round(c.score, 1),
+    rentSol: rent,
+    gasReserveSol: reserve,
+    entrySig: fill.signature
+  };
+  revalue(pos);
+  state.openPositions.push(pos);
+  posRt.set(pos.id, newRuntime(pos));
+  state.funnel.entries++;
+
+  state.agents.executor = 'APERTO ' + pos.ticker + ' @ ' + priceFmt(fill.execPrice);
+  addLog('ENTER ' + pos.ticker + ' size ' + usd(sizeUsd) + ' @ ' + priceFmt(fill.execPrice) + ' (slippage ' + fill.slippagePct.toFixed(2) +
+    '%, fee ' + usd(fees, 3) + ', tentativi ' + fill.attempts + ', score ' + c.score.toFixed(0) + ', buyRatio ' + c.buyRatio.toFixed(0) +
+    '%, liq ' + usd(c.liqUsd, 0) + ')');
+  sendTelegramMessage('ENTER ' + pos.ticker + ' [PAPER]' + NL +
+    'Size: ' + usd(sizeUsd) + ' @ ' + priceFmt(fill.execPrice) + NL +
+    'Slippage: ' + fill.slippagePct.toFixed(2) + '% (impact ' + num(fill.impactPct).toFixed(2) + '%) | Fee: ' + usd(fees, 3) + NL +
+    'Score: ' + c.score.toFixed(0) + ' | Buy Ratio: ' + c.buyRatio.toFixed(0) + '% | Liq: ' + usd(c.liqUsd, 0) + NL +
+    'Eta pool: ' + c.ageMin.toFixed(0) + 'm | RugCheck: ' + (meta && meta.verdict ? meta.verdict : 'n/d') +
+    (meta && meta.warns && meta.warns.length > 0 ? ' (' + meta.warns.length + ' warn)' : '') + NL +
+    'Gas SOL: ' + num(state.gas.sol).toFixed(4));
+  gasCheckLow();
+  saveState();
+  return pos;
+}
+
+// USCITA (parziale o totale). pctOfOriginal = percentuale della posizione ORIGINALE (tokensBought).
+// opts = { urgent, extraSlipPct, flag }. Ritorna { ok, closed }.
+async function executeSell(pos, pctOfOriginal, reason, opts, sid) {
+  const o = opts || {};
+  if (state.openPositions.indexOf(pos) < 0 || !(pos.tokens > 0)) return { ok: false, closed: false };
+  if (orderLocks.has(pos.mint)) return { ok: false, closed: false };
+  orderLocks.add(pos.mint);
+  try {
+    const urgent = !!o.urgent;
+    // quantita: percentuale dei token ORIGINALI (nessuna deriva da arrotondamenti ripetuti);
+    // se la vendita copre il residuo, o lascia solo polvere, si chiude tutto
+    let tokensToSell = floorDec(pos.tokensBought * pctOfOriginal / 100, pos.decimals);
+    const dust = Math.max(1 / Math.pow(10, pos.decimals), pos.tokensBought * 1e-6);
+    const closing = pctOfOriginal >= num(pos.remainingPct) - 0.0001 || tokensToSell >= pos.tokens - dust;
+    if (closing || tokensToSell > pos.tokens) tokensToSell = pos.tokens;
+    if (!(tokensToSell > 0)) return { ok: false, closed: false };
+
+    // gas: una uscita deve sempre poter essere pagata (ricarica forzata se serve)
+    if (num(state.gas.sol) < worstCaseSol(urgent)) gasTopup(Math.max(GAS_TOPUP_SOL, worstCaseSol(urgent)), 'forzata per una uscita');
+
+    const liqRef = pos.liqUsd > 0 ? pos.liqUsd : pos.entryLiqUsd;
+    const quote = await adapter.getQuote({
+      side: 'sell', mint: pos.mint, ticker: pos.ticker, amountTokens: tokensToSell, midPrice: pos.currentPrice,
+      liqUsd: liqRef, decimals: pos.decimals, slippageBps: urgent ? URGENT_SLIPPAGE_BPS : EXIT_SLIPPAGE_BPS,
+      urgent: urgent, extraSlipPct: o.extraSlipPct
+    });
+    if (!quote.ok) {
+      addLog('SYSTEM Quote di vendita ' + pos.ticker + ' rifiutata (' + quote.error + ')');
+      return { ok: false, closed: false };
+    }
+    const fill = await adapter.execute(quote, { maxAttempts: EXEC_MAX_ATTEMPTS, urgent: urgent, feeFn: txFeeSol });
+    if (sid !== undefined && state.sessionId !== sid) return { ok: false, closed: false };
+    if (state.openPositions.indexOf(pos) < 0) return { ok: false, closed: false };
+    if (!fill.ok) {
+      chargeFailedExit(pos, fill);
+      addLog('EXEC Vendita ' + pos.ticker + ' ' + fill.status + ' dopo ' + fill.attempts + ' tentativi (' + fill.error + '), riprovo al prossimo tick');
+      return { ok: false, closed: false };
+    }
+    // riconciliazione: i token venduti devono coincidere con quelli richiesti
+    if (Math.abs(fill.tokens - tokensToSell) > Math.max(1e-9, tokensToSell * 1e-9)) {
+      chargeFailedExit(pos, fill);
+      addLog('SYSTEM Riconciliazione vendita ' + pos.ticker + ' fallita: venduti ' + fill.tokens + ' invece di ' + tokensToSell);
+      return { ok: false, closed: false };
+    }
+    fill.closing = closing;
+    const closed = applySellFill(pos, fill, reason, o);
+    await reconcileTokens(pos.mint, closed ? 0 : pos.tokens, pos.decimals, pos.tokensBought);
+    return { ok: true, closed: closed };
+  } finally {
+    orderLocks.delete(pos.mint);
+  }
+}
+
+// Unico punto in cui una vendita modifica cassa, token, costo residuo, fee e statistiche.
+// Ritorna true se la posizione e stata chiusa.
+function applySellFill(pos, fill, reason, o) {
+  const gasUsd = chargeGas(fill.feeSol, fill.tipSol);
+  const closing = !!fill.closing;
+  const tokensSold = closing ? pos.tokens : fill.tokens;
+  const soldPct = pos.tokensBought > 0 ? tokensSold / pos.tokensBought * 100 : 0;
+  const net = fill.usdNet - gasUsd;
+  const fees = fill.ammFeeUsd + gasUsd;
+
+  state.availableCash += net;
+  state.feesPaid += fees;
+  state.slippagePaid += fill.slippageUsd;
+  pos.feesUsd += fees;
+  pos.slippageUsd += fill.slippageUsd;
+  pos.realizedPartialUsd += net;
+  // quantita e costo residuo sono DERIVATI dai token rimasti: nessuna deriva cumulativa
+  pos.tokens = closing ? 0 : Math.max(0, pos.tokens - tokensSold);
+  pos.remainingPct = closing || pos.tokensBought <= 0 ? 0 : round(pos.tokens / pos.tokensBought * 100, 4);
+  pos.costBasisRemaining = closing || pos.tokensBought <= 0 ? 0 : pos.outlayUsd * pos.tokens / pos.tokensBought;
+  if (o && o.flag) {
+    pos[o.flag] = true;
+    if (pos.tp3) pos.tp2 = true;
+    if (pos.tp2) pos.tp1 = true;
+  }
+  revalue(pos);
+
+  if (!closing) {
+    addLog('TP ' + pos.ticker + ' (' + reason + ') venduto ' + soldPct.toFixed(1) + '%, incassato ' + usd(net) +
+      ' (slippage ' + fill.slippagePct.toFixed(2) + '%, impact ' + num(fill.impactPct).toFixed(2) + '%)');
+    state.agents.executor = 'TP ' + pos.ticker + ' (' + reason + ')';
+    sendTelegramMessage('TP ' + pos.ticker + ' (' + reason + ')' + NL +
+      'Venduto ' + soldPct.toFixed(1) + '% | Incassato ' + usd(net) + NL +
+      'Residuo: ' + pos.remainingPct.toFixed(1) + '% | Mult: ' + pos.mult.toFixed(2) + 'x');
+    saveState();
+    return false;
+  }
+
+  // chiusura completa: rimborso rent ATA e rilascio riserva gas
+  state.gas.sol = num(state.gas.sol) + num(pos.rentSol);
+  state.gas.rentLockedSol = Math.max(0, num(state.gas.rentLockedSol) - num(pos.rentSol));
+  state.gas.reservedSol = Math.max(0, num(state.gas.reservedSol) - num(pos.gasReserveSol));
+
+  const tradeNet = pos.realizedPartialUsd - pos.outlayUsd;
+  const tradePct = pos.sizeUsd > 0 ? tradeNet / pos.sizeUsd * 100 : 0;
+  const st = state.stats;
+  st.closed++;
+  st.realizedPnl += tradeNet;
+  st.sumPct = num(st.sumPct) + tradePct;
+  if (tradeNet >= 0) {
+    st.wins++;
+    st.consecutiveLosses = 0;
+    st.grossProfit = num(st.grossProfit) + tradeNet;
+  } else {
+    st.losses++;
+    st.consecutiveLosses++;
+    st.grossLoss = num(st.grossLoss) + (-tradeNet);
+    if (st.consecutiveLosses > num(st.maxConsecutiveLosses)) st.maxConsecutiveLosses = st.consecutiveLosses;
+  }
+
+  const record = {
+    at: Date.now(),
+    ticker: pos.ticker,
+    mint: pos.mint,
+    net: round(tradeNet, 3),
+    pnlPct: round(tradePct, 2),
+    fees: round(pos.feesUsd, 3),
+    reason: reason,
+    peakMult: round(pos.peakMult, 2),
+    heldMin: round((Date.now() - pos.openedAt) / 60000, 1),
+    score: pos.entryScore
+  };
+  if (!st.bestTrade || record.net > st.bestTrade.net) st.bestTrade = { ticker: record.ticker, net: record.net };
+  if (!st.worstTrade || record.net < st.worstTrade.net) st.worstTrade = { ticker: record.ticker, net: record.net };
+  state.closedTrades.unshift(record);
+  if (state.closedTrades.length > CLOSED_MAX) state.closedTrades.length = CLOSED_MAX;
+  state.openPositions.splice(state.openPositions.indexOf(pos), 1);
+  posRt.delete(pos.id);
+  setMintCooldown(pos.mint, reason);
+
+  addLog('EXIT ' + pos.ticker + ' (' + reason + ') Netto: ' + susd(tradeNet) + ' (' + tradePct.toFixed(1) + '%), fee ' + usd(pos.feesUsd, 3));
+  state.agents.executor = 'CHIUSO ' + pos.ticker + ': ' + reason;
+  sendTelegramMessage('EXIT ' + pos.ticker + ' (' + reason + ')' + NL +
+    'Netto: ' + susd(tradeNet) + ' (' + tradePct.toFixed(1) + '%)' + NL +
+    'Fee totali: ' + usd(pos.feesUsd, 3) + ' | Slippage: ' + usd(pos.slippageUsd, 3) + NL +
+    'Picco: ' + pos.peakMult.toFixed(2) + 'x | Equity: ' + usd(calcTotalEquity()));
+  recordEquityPoint(true);
+  gasCheckLow();
+  saveState();
+  return true;
+}
+
+// ============================================================================
+// AGENTE 4: EXIT ENGINE (solo decisioni) + POSITION MONITOR (loop veloce)
+// ============================================================================
+// L exit engine NON vende: produce INTENTI di vendita {pct, reason, urgent, extraSlipPct, flag}
+// che il monitor esegue in sequenza tramite executeSell (adapter). I flag tp1/tp2/tp3 si impostano
+// SOLO dopo che la vendita e confermata: se la transazione fallisce, al tick dopo si riprova.
+//
+// RUG PROTECTION a piu livelli (tutti con prezzo e liquidita aggiornati ogni tick in ALERT MODE):
+//  1. liquidita assoluta < $2.500 o crollata del 75% rispetto all ingresso
+//  2. DRAIN DI LP: per un pool a prodotto costante liq e proporzionale alla radice del prezzo, quindi
+//     k = liq / sqrt(prezzo) e costante. Un calo di k oltre il 55% dal massimo recente (o oltre il 40% in
+//     una lettura) segnala rimozione di liquidita anche se il prezzo non si muove. Serve conferma su 2 letture.
+//  3. CRASH ISTANTANEO: prezzo -50% in un solo tick
+//  4. FLASH CRASH: prezzo -35% dal massimo degli ultimi 30s con liquidita sospetta (o dato liquidita
+//     vecchio di oltre 60s); -55% basta da solo
+//  5. NO-BID: prezzo assente per 30s per quel token mentre gli altri sono quotati
+const posRt = new Map();
+
+function kIndex(liq, price) {
+  return liq > 0 && price > 0 ? liq / Math.sqrt(price) : 0;
+}
+
+function newRuntime(pos) {
+  const k = kIndex(num(pos.liqUsd) || num(pos.entryLiqUsd), num(pos.currentPrice) || num(pos.entryPrice));
+  return {
+    hist: [],
+    spike: null,
+    fresh: false,
+    tickDropPct: 0,
+    flashDropPct: 0,
+    missSince: 0,
+    kHist: k > 0 ? [k] : [],
+    kPrev: k,
+    drainHits: 0,
+    drainRatio: 1,
+    alertUntil: 0
+  };
+}
+
+function getRt(pos) {
+  let rt = posRt.get(pos.id);
+  if (!rt) {
+    rt = newRuntime(pos);
+    posRt.set(pos.id, rt);
+  }
+  return rt;
+}
+
+// Applica il dato di mercato del tick a una posizione: prezzo (con filtro anti-spike rialzista),
+// liquidita (indice k), storico per il flash crash e assenza di quotazione (no-bid).
+function ingestTick(pos, d, now, sources) {
+  const rt = getRt(pos);
+  rt.fresh = false;
+  rt.tickDropPct = 0;
+  rt.flashDropPct = 0;
+  if (!d) {
+    if (!rt.missSince) rt.missSince = now;
+    revalue(pos);
+    return;
+  }
+  rt.missSince = 0;
+  const prev = pos.currentPrice;
+  const gapMs = pos.lastPriceAt > 0 ? now - pos.lastPriceAt : 0;
+  const price = d.price;
+  let accepted = true;
+
+  // FILTRO ANTI-SPIKE: un rialzo oltre SPIKE_UP_PCT in un solo tick si accetta solo se il tick
+  // successivo lo conferma (evita TP e picchi falsi da una quotazione anomala). I cali si accettano subito.
+  if (prev > 0 && price > prev * (1 + SPIKE_UP_PCT / 100)) {
+    const confirmWindow = 3 * MONITOR_INTERVAL_MS + 5000;
+    if (rt.spike && now - rt.spike.t <= confirmWindow && Math.abs(price - rt.spike.price) / rt.spike.price <= 0.25) {
+      rt.spike = null;
+    } else {
+      rt.spike = { price: price, t: now };
+      accepted = false;
+    }
+  } else {
+    rt.spike = null;
+  }
+
+  if (accepted) {
+    if (prev > 0 && price < prev && gapMs <= 30000) rt.tickDropPct = (1 - price / prev) * 100;
+    pos.currentPrice = price;
+    pos.priceSource = d.source;
+    pos.lastPriceAt = now;
+    rt.fresh = true;
+    rt.hist.push({ t: now, p: price });
+    while (rt.hist.length > 0 && (now - rt.hist[0].t > FLASH_WINDOW_MS * 2 || rt.hist.length > 40)) rt.hist.shift();
+    let hi = price;
+    for (let h = 0; h < rt.hist.length; h++) {
+      if (now - rt.hist[h].t <= FLASH_WINDOW_MS && rt.hist[h].p > hi) hi = rt.hist[h].p;
+    }
+    rt.flashDropPct = hi > 0 ? (1 - price / hi) * 100 : 0;
+  }
+  sources[d.source] = 1;
+
+  // Liquidita: indice k = liq / sqrt(prezzo), costante in un pool a prodotto costante
+  if (d.liq !== null && d.liq !== undefined && d.liq >= 0) {
+    const k = kIndex(d.liq, pos.currentPrice);
+    if (k > 0 && rt.kHist.length > 0) {
+      let kPeak = 0;
+      for (let i = 0; i < rt.kHist.length; i++) if (rt.kHist[i] > kPeak) kPeak = rt.kHist[i];
+      const ratio = kPeak > 0 ? k / kPeak : 1;
+      const step = rt.kPrev > 0 ? k / rt.kPrev : 1;
+      rt.drainRatio = Math.min(ratio, step);
+      if (ratio < LIQ_DRAIN_RATIO || step < LIQ_DRAIN_STEP) rt.drainHits++;
+      else rt.drainHits = 0;
+    }
+    if (k > 0) {
+      rt.kHist.push(k);
+      if (rt.kHist.length > 12) rt.kHist.shift();
+      rt.kPrev = k;
+    }
+    pos.liqUsd = d.liq;
+    pos.lastLiqAt = now;
+  }
+
+  if (rt.drainHits >= 1 || rt.flashDropPct >= 20 || rt.tickDropPct >= 20 || rt.missSince > 0) {
+    rt.alertUntil = now + ALERT_MODE_MS;
+  }
+  revalue(pos);
+}
+
+// Ritorna null oppure { code, reason } se la posizione va chiusa subito (uscita urgente)
+function detectEmergency(pos, rt, now, globalOutage) {
+  if (pos.lastLiqAt > 0 && now - pos.lastLiqAt <= LIQ_STALE_MS) {
+    const crashedAbs = pos.liqUsd < LIQ_CRASH_ABS_USD;
+    const crashedRel = pos.entryLiqUsd > 0 && pos.liqUsd < pos.entryLiqUsd * (1 - LIQ_CRASH_DROP);
+    if (crashedAbs || crashedRel) {
+      return { code: 'LIQ', reason: 'RUG/ILLIQUIDITA liq ' + usd(pos.liqUsd, 0) + ' (ingresso ' + usd(pos.entryLiqUsd, 0) + ')' };
+    }
+  }
+  if (rt.drainHits >= 2) {
+    return { code: 'DRAIN', reason: 'RUG/LP-DRAIN liquidita -' + ((1 - rt.drainRatio) * 100).toFixed(0) + '% oltre l effetto prezzo' };
+  }
+  if (rt.tickDropPct >= INSTANT_CRASH_PCT) {
+    return { code: 'CRASH', reason: 'RUG/CRASH -' + rt.tickDropPct.toFixed(0) + '% in un tick' };
+  }
+  if (rt.flashDropPct >= FLASH_DROP_PCT) {
+    const liqAge = pos.lastLiqAt > 0 ? now - pos.lastLiqAt : Infinity;
+    const evidence = rt.drainHits >= 1 || liqAge > 60000;
+    if (rt.flashDropPct >= FLASH_EXTREME_PCT || evidence) {
+      return {
+        code: 'FLASH',
+        reason: 'RUG/FLASH-CRASH -' + rt.flashDropPct.toFixed(0) + '% in ' + Math.round(FLASH_WINDOW_MS / 1000) + 's' + (evidence ? ' con liquidita sospetta' : '')
+      };
+    }
+  }
+  if (!globalOutage && rt.missSince > 0 && now - rt.missSince >= NO_BID_MS) {
+    return { code: 'NOBID', reason: 'RUG/NO-BID prezzo assente da ' + Math.round((now - rt.missSince) / 1000) + 's' };
+  }
+  return null;
+}
+
+// Tier del trailing dai flag persistenti: a ogni scaglione la frazione del picco scende
+// (trailing piu largo) ma il floor sale.
+function trailTier(pos) {
+  if (pos.tp3) return { n: 3, frac: TRAIL3_FRAC, floor: TRAIL3_FLOOR };
+  if (pos.tp2) return { n: 2, frac: TRAIL2_FRAC, floor: TRAIL2_FLOOR };
+  return { n: 1, frac: TRAIL1_FRAC, floor: TRAIL1_FLOOR };
+}
+
+// Regole di uscita asimmetriche valutate con il prezzo piu recente. Ritorna un array di intenti.
+// priceFresh = true solo se questo tick ha portato un prezzo accettato per la posizione.
+// GAP: se il prezzo salta oltre TP1 e TP2 nello stesso tick, gli intenti TP1 e TP2 escono in sequenza
+// (e l eventuale flag moonbag), calcolati con lo stesso prezzo; il trailing del tick dopo usa lo scaglione nuovo.
+function evaluateExits(pos, priceFresh, now, emergency) {
+  const intents = [];
+  if (emergency) {
+    intents.push({ pct: 100, reason: emergency.reason, urgent: true, extraSlipPct: RUG_EXTRA_SLIPPAGE_PCT, flag: null, kind: 'RUG' });
+    return intents;
+  }
+  if (!priceFresh) return intents;
+  const ageMin = (now - pos.openedAt) / 60000;
+
+  // 1) Stop loss secco (uscita urgente: il prezzo sta scendendo)
+  if (pos.mult <= STOP_LOSS_MULT) {
+    intents.push({ pct: 100, reason: 'STOP LOSS -' + Math.round((1 - STOP_LOSS_MULT) * 100) + '%', urgent: true, extraSlipPct: 0, flag: null, kind: 'SL' });
+    return intents;
+  }
+  // 2) Trailing a scaglioni dopo TP1 (T1 75%/1.45x, T2 65%/2.50x, T3 55%/4.50x)
+  if (pos.tp1) {
+    const t = trailTier(pos);
+    const trailStop = Math.max(t.floor, pos.peakMult * t.frac);
+    if (pos.mult <= trailStop) {
+      intents.push({
+        pct: 100,
+        reason: 'TRAILING STOP T' + t.n + ' ' + trailStop.toFixed(2) + 'x (picco ' + pos.peakMult.toFixed(2) + 'x)',
+        urgent: false, extraSlipPct: 0, flag: null, kind: 'TRAIL'
+      });
+      return intents;
+    }
+  }
+  // 3) Take profit scalari, in sequenza anche se il prezzo salta piu soglie insieme
+  let tp1Done = pos.tp1;
+  let tp2Done = pos.tp2;
+  if (!tp1Done && pos.mult >= TP1_MULT) {
+    intents.push({ pct: TP1_PCT, reason: 'TP1 ' + TP1_MULT.toFixed(1) + 'x', urgent: false, extraSlipPct: 0, flag: 'tp1', kind: 'TP' });
+    tp1Done = true;
+  }
+  if (!tp2Done && tp1Done && pos.mult >= TP2_MULT) {
+    intents.push({ pct: TP2_PCT, reason: 'TP2 ' + TP2_MULT.toFixed(1) + 'x', urgent: false, extraSlipPct: 0, flag: 'tp2', kind: 'TP' });
+    tp2Done = true;
+  }
+  // TP3: nessuna vendita. Il residuo corre libero con trailing T3, senza tetto massimo
+  if (!pos.tp3 && tp2Done && pos.mult >= TP3_MULT) {
+    intents.push({ pct: 0, reason: 'MOONBAG', urgent: false, extraSlipPct: 0, flag: 'tp3', kind: 'FLAG' });
+  }
+  // 4) Time stop: dopo TIME_STOP_MIN minuti sotto TIME_STOP_MULT senza TP1 libera lo slot
+  if (intents.length === 0 && ageMin >= TIME_STOP_MIN && pos.mult < TIME_STOP_MULT && !pos.tp1) {
+    intents.push({ pct: 100, reason: 'TIME STOP ' + TIME_STOP_MIN + 'm', urgent: false, extraSlipPct: 0, flag: null, kind: 'TIME' });
+  }
+  return intents;
+}
+
+function applyFlag(pos, flag) {
+  if (flag === 'tp3') {
+    pos.tp3 = true;
+    pos.tp2 = true;
+    pos.tp1 = true;
+    addLog('MOONBAG ' + pos.ticker + ' oltre ' + TP3_MULT.toFixed(1) + 'x: residuo ' + num(pos.remainingPct).toFixed(1) +
+      '% libero, trailing 55% del picco (floor ' + TRAIL3_FLOOR.toFixed(2) + 'x)');
+    sendTelegramMessage('MOONBAG ' + pos.ticker + NL +
+      'Oltre ' + TP3_MULT.toFixed(1) + 'x | Mult: ' + pos.mult.toFixed(2) + 'x' + NL +
+      'Residuo ' + num(pos.remainingPct).toFixed(1) + '% con trailing 55% del picco (floor ' + TRAIL3_FLOOR.toFixed(2) + 'x)');
+    saveState();
+  } else {
+    pos[flag] = true;
+  }
+}
+
+// Esegue gli intenti di una posizione in ordine. Si ferma al primo ordine fallito o alla chiusura.
+async function runExitIntents(pos, intents, sid) {
+  for (let i = 0; i < intents.length; i++) {
+    if (state.sessionId !== sid || state.openPositions.indexOf(pos) < 0) return;
+    const it = intents[i];
+    if (it.pct <= 0) {
+      if (it.flag) applyFlag(pos, it.flag);
+      continue;
+    }
+    const res = await executeSell(pos, it.pct, it.reason, { urgent: it.urgent, extraSlipPct: it.extraSlipPct, flag: it.flag }, sid);
+    if (!res.ok || res.closed) return;
+  }
+}
+
+// ============================================================================
+// LOOP VELOCE: POSITION MONITOR (ogni 5s, solo con posizioni aperte)
+// ============================================================================
+let isMonitorRunning = false;
+let isScannerRunning = false;
+let shuttingDown = false;
+let lastBooksCheckAt = 0;
+
+function checkDrawdown() {
+  const now = Date.now();
+  const eq = calcTotalEquity();
+  if (eq > state.peakEquity) state.peakEquity = eq;
+
+  // Baseline giornaliera: si rinnova ogni 24h (il rollover NON riattiva mai il bot)
+  if (!(num(state.dayStartEquity) > 0) || now - num(state.dayStartAt) >= DAY_MS) {
+    state.dayStartEquity = eq;
+    state.dayStartAt = now;
+  }
+
+  // Livello 2 - HARD FLOOR (% di startEquity): pausa definitiva, solo /reset sblocca
+  const floorUsd = state.startEquity * HARD_FLOOR_PCT / 100;
+  if (!state.hardHalt && eq < floorUsd) {
+    state.hardHalt = true;
+    state.status = 'PAUSED';
+    state.pauseReason = 'HARD FLOOR: equity ' + usd(eq) + ' < ' + usd(floorUsd) + ' (' + HARD_FLOOR_PCT + '% di ' + usd(state.startEquity) + ')';
+    addLog('SYSTEM Bot in PAUSA DEFINITIVA: ' + state.pauseReason);
+    sendTelegramMessage('HARD FLOOR RAGGIUNTO' + NL + state.pauseReason + NL +
+      'Pausa definitiva: nuovi ingressi bloccati, le posizioni aperte restano monitorate. Solo /reset ripristina il bot.');
+    saveState();
+    return;
+  }
+
+  // Livello 1 - DAILY DRAWDOWN: pausa manuale, si riprende solo con /riprendi
+  const ddDay = state.dayStartEquity > 0 ? (eq - state.dayStartEquity) / state.dayStartEquity * 100 : 0;
+  if (state.status === 'ACTIVE' && ddDay <= -DAILY_DD_PCT) {
+    state.status = 'PAUSED';
+    state.pauseReason = 'Daily drawdown ' + ddDay.toFixed(1) + '% (limite -' + DAILY_DD_PCT + '%, base ' + usd(state.dayStartEquity) + ')';
+    addLog('SYSTEM Bot messo in PAUSA: ' + state.pauseReason);
+    sendTelegramMessage('STOP DAILY DRAWDOWN' + NL + state.pauseReason + NL +
+      'Nuovi ingressi sospesi, le posizioni restano monitorate. Riprendi manualmente con /riprendi.');
+    saveState();
+  }
+}
+
+// Controllo periodico della contabilita: cassa attesa dai registri contro cassa reale
+function booksHealthCheck() {
+  const now = Date.now();
+  if (now - lastBooksCheckAt < 10 * 60 * 1000) return;
+  lastBooksCheckAt = now;
+  const b = reconcileBooks();
+  if (!b.ok) addLog('SYSTEM RECONCILE deriva cassa ' + usd(b.drift, 4) + ' (attesa ' + usd(b.expectedCash, 4) + ', reale ' + usd(b.cash, 4) + ')');
+}
+
+async function monitorPositions(sid) {
+  const mints = state.openPositions.map(function (p) { return p.mint; });
+  const now0 = Date.now();
+  let alert = false;
+  for (let i = 0; i < state.openPositions.length; i++) {
+    const r0 = posRt.get(state.openPositions[i].id);
+    if (r0 && r0.alertUntil > now0) alert = true;
+  }
+  const data = await fetchMonitorData(mints, alert);
+  if (state.sessionId !== sid) return;
+
+  const now = Date.now();
+  const tradesBefore = state.stats.closed;
+  const openBefore = state.openPositions.length;
+  const sources = {};
+  const globalOutage = data.size === 0;
+
+  // 1) fase sincrona: dati -> prezzi -> intenti (nessun await, stato sempre coerente)
+  const snapshot = state.openPositions.slice();
+  const plans = [];
+  for (let i = 0; i < snapshot.length; i++) {
+    const pos = snapshot[i];
+    ingestTick(pos, data.get(pos.mint), now, sources);
+    const rt = getRt(pos);
+    const emergency = detectEmergency(pos, rt, now, globalOutage);
+    const intents = evaluateExits(pos, rt.fresh, now, emergency);
+    if (intents.length > 0) plans.push({ pos: pos, intents: intents });
+  }
+
+  // 2) fase di esecuzione: ordini in sequenza, con revalidazione dopo ogni await
+  for (let j = 0; j < plans.length; j++) {
+    if (state.sessionId !== sid) return;
+    await runExitIntents(plans[j].pos, plans[j].intents, sid);
+  }
+  if (state.sessionId !== sid) return;
+
+  const srcText = Object.keys(sources).join('+') || 'nessun prezzo';
+  let alertCount = 0;
+  for (let a = 0; a < state.openPositions.length; a++) {
+    const r1 = posRt.get(state.openPositions[a].id);
+    if (r1 && r1.alertUntil > now) alertCount++;
+  }
+  state.agents.executor = 'Monitor ' + state.openPositions.length + ' posizioni | prezzi: ' + srcText + (alertCount > 0 ? ' | ALERT rug ' + alertCount : '');
+  checkDrawdown();
+  recordEquityPoint(state.stats.closed !== tradesBefore || state.openPositions.length !== openBefore);
+  gasCheckLow();
+  saveStateIfDue();
+}
+
+async function monitorTick() {
+  if (shuttingDown || isMonitorRunning) return;
+  if (state.openPositions.length === 0) return;
+  isMonitorRunning = true;
+  try {
+    await monitorPositions(state.sessionId);
+  } catch (err) {
+    console.error('[MONITOR] Errore:', err.message);
+  } finally {
+    isMonitorRunning = false;
+  }
+}
+
+// ============================================================================
+// LOOP LENTO: TOKEN SCANNER (ogni 25s, solo se ACTIVE e con slot liberi)
+// ============================================================================
+async function scannerTick() {
+  if (shuttingDown || isScannerRunning) return;
+  if (state.status !== 'ACTIVE') return;
+  if (state.openPositions.length + entriesInFlight >= MAX_POSITIONS) {
+    state.agents.scanner = 'Slot pieni (' + state.openPositions.length + '/' + MAX_POSITIONS + ') - Monitoraggio';
+    return;
+  }
+  isScannerRunning = true;
+  const sid = state.sessionId;
+  try {
+    await refreshSolPriceIfStale();
+    if (state.sessionId !== sid) return;
+    const scan = await runScannerAgent();
+    if (state.sessionId !== sid) return;
+    const candidates = scan.candidates;
+    let rugChecks = 0;
+    for (let i = 0; i < candidates.length; i++) {
+      const cand = candidates[i];
+      if (shuttingDown || state.sessionId !== sid) break;
+      if (state.status !== 'ACTIVE' || state.openPositions.length + entriesInFlight >= MAX_POSITIONS) break;
+      if (state.openPositions.some(function (p) { return p.mint === cand.mint; })) continue;
+      if (isMintBanned(cand.mint, Date.now())) continue;
+
+      const cached = rugCache.get(cand.mint);
+      if (!(cached && cached.until > Date.now())) {
+        if (rugChecks >= MAX_RUGCHECKS_PER_SCAN) break;
+        rugChecks++;
+      }
+      const rug = await runRugCheckAgent(cand);
+      if (state.sessionId !== sid || state.status !== 'ACTIVE' || state.openPositions.length + entriesInFlight >= MAX_POSITIONS) break;
+      if (!rug.pass) continue;
+
+      const sizeUsd = runSizerAgent(cand, rug);
+      if (sizeUsd <= 0) {
+        bump(state.funnel.reasons, 'SIZE');
+        break;
+      }
+      entriesInFlight++;
+      try {
+        await executeBuy(cand, sizeUsd, rug, sid);
+      } finally {
+        entriesInFlight--;
+      }
+    }
+    if (state.sessionId !== sid) return;
+    checkDrawdown();
+    recordEquityPoint(false);
+    booksHealthCheck();
+    saveStateIfDue();
+  } catch (err) {
+    console.error('[SCANNER] Errore nel ciclo:', err);
+  } finally {
+    isScannerRunning = false;
+  }
+}
+
+// ============================================================================
+// PWA: icone, manifest e service worker (nessun file esterno, generati in memoria)
+// ============================================================================
+function generateSolidPng(width, height, r, g, b) {
+  const signature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+
+  function crc32(buf) {
+    let crc = ~0;
+    for (let i = 0; i < buf.length; i++) {
+      crc ^= buf[i];
+      for (let j = 0; j < 8; j++) {
+        crc = (crc >>> 1) ^ ((crc & 1) ? 0xedb88320 : 0);
+      }
+    }
+    return (~crc) >>> 0;
+  }
+
+  function chunk(type, data) {
+    const typeBuf = Buffer.from(type, 'ascii');
+    const lenBuf = Buffer.alloc(4);
+    lenBuf.writeUInt32BE(data.length, 0);
+    const crcBuf = Buffer.alloc(4);
+    crcBuf.writeUInt32BE(crc32(Buffer.concat([typeBuf, data])), 0);
+    return Buffer.concat([lenBuf, typeBuf, data, crcBuf]);
+  }
+
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 2;
+
+  const border = Math.round(width / 12);
+  const rowSize = 1 + width * 3;
+  const raw = Buffer.alloc(rowSize * height);
+  for (let y = 0; y < height; y++) {
+    raw[y * rowSize] = 0;
+    for (let x = 0; x < width; x++) {
+      const idx = y * rowSize + 1 + x * 3;
+      const isBorder = x < border || x >= width - border || y < border || y >= height - border;
+      raw[idx] = isBorder ? 52 : r;
+      raw[idx + 1] = isBorder ? 211 : g;
+      raw[idx + 2] = isBorder ? 153 : b;
+    }
+  }
+
+  return Buffer.concat([
+    signature,
+    chunk('IHDR', ihdr),
+    chunk('IDAT', zlib.deflateSync(raw)),
+    chunk('IEND', Buffer.alloc(0))
+  ]);
+}
+
+const ICON_192_PNG = generateSolidPng(192, 192, 13, 19, 33);
+const ICON_512_PNG = generateSolidPng(512, 512, 13, 19, 33);
+
+const MANIFEST_JSON = JSON.stringify({
+  name: 'Gemini Bot - Live Dashboard',
+  short_name: 'Gemini Bot',
+  start_url: '/',
+  scope: '/',
+  display: 'standalone',
+  background_color: '#060911',
+  theme_color: '#060911',
+  icons: [
+    { src: '/icon-192.png', sizes: '192x192', type: 'image/png', purpose: 'any' },
+    { src: '/icon-512.png', sizes: '512x512', type: 'image/png', purpose: 'any' },
+    { src: '/icon-512.png', sizes: '512x512', type: 'image/png', purpose: 'maskable' }
+  ]
+}, null, 2);
+
+// Service worker minimo (solo installabilita PWA, nessuna cache)
+const SERVICE_WORKER_JS = [
+  'self.addEventListener(' + SQ + 'install' + SQ + ', function () { self.skipWaiting(); });',
+  'self.addEventListener(' + SQ + 'activate' + SQ + ', function (e) { e.waitUntil(self.clients.claim()); });',
+  'self.addEventListener(' + SQ + 'fetch' + SQ + ', function () {});'
+].join(NL);
+
+// ============================================================================
+// SERVER HTTP E API REST (retrocompatibile: /api/state e /api/reset invariati, solo campi aggiunti)
+// ============================================================================
+function queryParam(url, name) {
+  const q = String(url || '').split('?')[1];
+  if (!q) return '';
+  const parts = q.split('&');
+  for (let i = 0; i < parts.length; i++) {
+    const kv = parts[i].split('=');
+    if (kv[0] === name) {
+      try {
+        return decodeURIComponent(kv[1] || '');
+      } catch (e) {
+        return '';
+      }
+    }
+  }
+  return '';
+}
+
+function checkAuth(req) {
+  if (!DASHBOARD_TOKEN) return true;
+  const authHeader = String(req.headers['authorization'] || '');
+  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  return token === DASHBOARD_TOKEN || queryParam(req.url, 'token') === DASHBOARD_TOKEN;
+}
+
+function corsHeaders(extra) {
+  return Object.assign({
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Methods': 'GET, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+    'Cache-Control': 'no-store'
+  }, extra || {});
+}
+
+function sendJson(res, statusCode, payload, cors) {
+  const headers = { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' };
+  res.writeHead(statusCode, cors ? corsHeaders(headers) : headers);
+  res.end(JSON.stringify(payload));
+}
+
+function networkSnapshot() {
+  const out = {};
+  const keys = Object.keys(netStats);
+  const now = Date.now();
+  for (let i = 0; i < keys.length; i++) {
+    const s = netStats[keys[i]];
+    out[keys[i]] = {
+      calls: s.calls,
+      ok: s.ok,
+      err: s.err,
+      rl429: s.rl,
+      cooldownMs: Math.max(0, (s.until || 0) - now)
+    };
+  }
+  return out;
+}
+
+function buildStateResponse() {
+  const equity = calcTotalEquity();
+  const unrealizedPnl = calcUnrealizedPnl();
+  const pnl = equity - state.startEquity;
+  const pnlPct = state.startEquity > 0 ? pnl / state.startEquity * 100 : 0;
+  const drawdownPct = state.peakEquity > 0 ? Math.min(0, (equity - state.peakEquity) / state.peakEquity * 100) : 0;
+  const winRate = state.stats.closed > 0 ? state.stats.wins / state.stats.closed * 100 : 0;
+  const f = state.funnel;
+
+  return {
+    ok: true,
+    serverTime: Date.now(),
+    instanceId: INSTANCE_ID,
+    version: VERSION,
+    mode: EXECUTION_MODE.toUpperCase(),
+    storage: 'JSON File (data/state.json)',
+    status: state.status,
+    pauseReason: state.pauseReason,
+    equity: round(equity, 4),
+    startEquity: state.startEquity,
+    availableCash: round(state.availableCash, 4),
+    peakEquity: round(state.peakEquity, 4),
+    pnl: round(pnl, 4),
+    pnlPct: round(pnlPct, 2),
+    unrealizedPnl: round(unrealizedPnl, 4),
+    drawdownPct: round(drawdownPct, 2),
+    feesPaid: round(state.feesPaid, 4),
+    slippagePaid: round(state.slippagePaid, 4),
+    config: {
+      maxPositions: MAX_POSITIONS,
+      sizePct: SIZE_PCT,
+      ddStopPct: DAILY_DD_PCT,
+      hardFloorPct: HARD_FLOOR_PCT,
+      feeNetworkUsd: round(txFeeTotalSol(false, 0) * getSolUsd(), 5),
+      feeSwapPct: FEE_SWAP_PCT,
+      monitorIntervalMs: MONITOR_INTERVAL_MS,
+      scanIntervalMs: SCAN_INTERVAL_MS,
+      minEntryScore: MIN_ENTRY_SCORE,
+      filters: {
+        minLiqUsd: MIN_LIQ_USD,
+        minPoolAgeMin: MIN_POOL_AGE_MIN,
+        maxPoolAgeMin: MAX_POOL_AGE_MIN,
+        minVol5mUsd: MIN_VOL5M_USD,
+        minTurnover5m: MIN_TURNOVER_5M,
+        minTx5m: MIN_TX_5M,
+        minBuyRatioHard: MIN_BUY_RATIO_HARD,
+        minVolAccelHard: MIN_VOL_ACCEL_HARD,
+        minM5ChangePct: MIN_M5_CHANGE_PCT,
+        maxM5ChangePct: MAX_M5_CHANGE_PCT,
+        maxH1ChangePct: MAX_H1_CHANGE_PCT,
+        maxFdvLiqHard: MAX_FDV_LIQ_HARD,
+        maxAvgTxLiqFrac: MAX_AVG_TX_LIQ_FRAC,
+        maxTurnover5m: MAX_TURNOVER_5M,
+        honeyMinTx: HONEY_MIN_TX,
+        honeyMaxSellPct: HONEY_MAX_SELL_PCT,
+        minEntryScore: MIN_ENTRY_SCORE,
+        rugMaxTop1Pct: RUG_MAX_TOP1_PCT,
+        rugMaxTop10Pct: RUG_MAX_TOP10_PCT,
+        rugMinLpLockedPct: RUG_MIN_LP_LOCKED_PCT,
+        rugMaxPoints: RUG_MAX_POINTS,
+        rugMaxScore: RUG_MAX_SCORE
+      },
+      exits: {
+        stopLossMult: STOP_LOSS_MULT,
+        tp1Mult: TP1_MULT,
+        tp1Pct: TP1_PCT,
+        tp2Mult: TP2_MULT,
+        tp2Pct: TP2_PCT,
+        tp3Mult: TP3_MULT,
+        timeStopMin: TIME_STOP_MIN,
+        timeStopMult: TIME_STOP_MULT
+      },
+      execution: {
+        mode: EXECUTION_MODE.toUpperCase(),
+        baseFeeSol: BASE_FEE_SOL,
+        priorityFeeSol: PRIORITY_FEE_SOL,
+        jitoTipSol: JITO_TIP_SOL,
+        urgentFeeMult: URGENT_FEE_MULT,
+        retryFeeEscalation: RETRY_FEE_ESCALATION,
+        maxAttempts: EXEC_MAX_ATTEMPTS,
+        baseSlippagePct: BASE_SLIPPAGE_PCT,
+        entrySlippageBps: ENTRY_SLIPPAGE_BPS,
+        exitSlippageBps: EXIT_SLIPPAGE_BPS,
+        urgentSlippageBps: URGENT_SLIPPAGE_BPS,
+        ataRentSol: ATA_RENT_SOL,
+        solUsd: round(getSolUsd(), 2)
+      }
+    },
+    agents: state.agents,
+    openPositions: state.openPositions,
+    closedTrades: state.closedTrades.slice(0, 50),
+    equityHistory: sampleHistory(state.equityHistory, 400),
+    logs: state.logs.slice(0, 50),
+    stats: Object.assign({}, state.stats, {
+      winRate: round(winRate, 1),
+      uptimeMs: Date.now() - START_TIME
+    }),
+    analytics: computeAnalytics(),
+    funnel: Object.assign({}, f, {
+      sinceMs: Date.now() - f.since,
+      gatePassPct: f.evaluated > 0 ? round(f.passedGates / f.evaluated * 100, 2) : 0,
+      scorePassPct: f.evaluated > 0 ? round(f.passedScore / f.evaluated * 100, 2) : 0,
+      reasonsTop: topEntries(f.reasons, 8),
+      recent: state.recentRejects.slice(0, 20)
+    }),
+    gas: {
+      sol: round(state.gas.sol, 6),
+      freeSol: round(gasFreeSol(), 6),
+      reservedSol: round(state.gas.reservedSol, 6),
+      rentLockedSol: round(state.gas.rentLockedSol, 6),
+      spentSol: round(state.gas.spentSol, 6),
+      tipsSol: round(state.gas.tipsSol, 6),
+      topupSol: round(state.gas.topupSol, 6),
+      topups: state.gas.topups,
+      exitReservePerPositionSol: round(exitReserveSol(), 6),
+      solUsd: round(getSolUsd(), 2)
+    },
+    books: reconcileBooks(),
+    network: networkSnapshot()
+  };
+}
+
+function handleRequest(req, res) {
+  const urlPath = (req.url || '/').split('?')[0];
+  const method = String(req.method || 'GET').toUpperCase();
+
+  if (urlPath === '/health') {
+    sendJson(res, 200, { ok: true, instanceId: INSTANCE_ID, status: state.status, openPositions: state.openPositions.length }, false);
+    return;
+  }
+
+  if (method === 'OPTIONS') {
+    res.writeHead(204, urlPath === '/api/state' ? corsHeaders() : { 'Cache-Control': 'no-store' });
+    res.end();
+    return;
+  }
+
+  if ((method === 'GET' || method === 'HEAD') && (urlPath === '/' || urlPath === '/index.html')) {
+    fs.readFile(HTML_FILE, 'utf8', function (err, html) {
+      if (err) {
+        res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Errore: file index.html non trovato nella root del progetto.');
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' });
+      res.end(html);
+    });
+    return;
+  }
+
+  if (method === 'GET' && urlPath === '/manifest.json') {
+    res.writeHead(200, { 'Content-Type': 'application/manifest+json; charset=utf-8', 'Cache-Control': 'no-cache' });
+    res.end(MANIFEST_JSON);
+    return;
+  }
+
+  if (method === 'GET' && urlPath === '/sw.js') {
+    res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'no-cache' });
+    res.end(SERVICE_WORKER_JS);
+    return;
+  }
+
+  if (method === 'GET' && (urlPath === '/icon-192.png' || urlPath === '/icon-512.png' || urlPath === '/favicon.ico')) {
+    res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'public, max-age=86400' });
+    res.end(urlPath === '/icon-512.png' ? ICON_512_PNG : ICON_192_PNG);
+    return;
+  }
+
+  if (urlPath.startsWith('/api/')) {
+    if (!checkAuth(req)) {
+      sendJson(res, 401, { ok: false, error: 'Non autorizzato: token non valido o mancante.' }, urlPath === '/api/state');
+      return;
+    }
+
+    if (method === 'GET' && urlPath === '/api/state') {
+      sendJson(res, 200, buildStateResponse(), true);
+      return;
+    }
+
+    if (method === 'POST' && urlPath === '/api/reset') {
+      const ct = String(req.headers['content-type'] || '').toLowerCase();
+      if (ct.indexOf('application/json') !== 0) {
+        sendJson(res, 415, { ok: false, error: 'Serve Content-Type application/json.' }, false);
+        return;
+      }
+      let body = '';
+      let tooBig = false;
+      req.on('data', function (chunk) {
+        body += chunk;
+        if (body.length > 1e4) {
+          tooBig = true;
+          req.destroy();
+        }
+      });
+      req.on('end', async function () {
+        if (tooBig) return;
+        try {
+          const parsed = JSON.parse(body || '{}');
+          if (parsed.confirm !== 'RESET') {
+            sendJson(res, 400, { ok: false, error: 'Conferma RESET mancante.' }, false);
+            return;
+          }
+          const oldEq = calcTotalEquity();
+          // il riepilogo pre-reset non deve mai bloccare l API: attesa massima 4 secondi, poi si prosegue
+          await Promise.race([
+            sendTelegramMessage(
+              'GEMINI BOT - BACKUP PRE-RESET (' + INSTANCE_ID + ')' + NL +
+              'Equity finale: ' + usd(oldEq) + NL +
+              'Trade chiusi: ' + state.stats.closed + ' (' + state.stats.wins + 'W / ' + state.stats.losses + 'L)' + NL +
+              'PnL Realizzato: ' + usd(state.stats.realizedPnl) + NL +
+              'Fee pagate: ' + usd(state.feesPaid)
+            ),
+            sleep(4000)
+          ]);
+          resetSession('dashboard');
+          sendJson(res, 200, { ok: true }, false);
+        } catch (err) {
+          sendJson(res, 400, { ok: false, error: 'Richiesta JSON non valida.' }, false);
+        }
+      });
+      return;
+    }
+  }
+
+  res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+  res.end('404 Not Found');
+}
+
+const server = http.createServer(handleRequest);
+
+// ============================================================================
+// AVVIO, SCHEDULER E SPEGNIMENTO PULITO
+// ============================================================================
+let monitorTimer = null;
+let scannerTimer = null;
+let tgTimer = null;
+
+function gracefulShutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(NL + '[SYSTEM] Ricevuto ' + signal + ', fermo i loop e salvo lo stato...');
+  if (monitorTimer) clearInterval(monitorTimer);
+  if (scannerTimer) clearInterval(scannerTimer);
+  if (tgTimer) clearInterval(tgTimer);
+  // lo stato e sempre coerente (modifiche sincrone): anche allo scadere del timeout si salva prima di uscire
+  const killer = setTimeout(function () {
+    saveState();
+    process.exit(0);
+  }, 8000);
+  const waitLoops = setInterval(function () {
+    if (!isMonitorRunning && !isScannerRunning && entriesInFlight === 0 && orderLocks.size === 0) {
+      clearInterval(waitLoops);
+      clearTimeout(killer);
+      saveState();
+      server.close(function () { process.exit(0); });
+      if (typeof server.closeIdleConnections === 'function') server.closeIdleConnections();
+      setTimeout(function () { process.exit(0); }, 700);
+    }
+  }, 100);
+}
+
+function startup() {
+  loadState();
+  if (EXECUTION_MODE_REQUESTED !== 'paper') {
+    addLog('SYSTEM EXECUTION_MODE=' + EXECUTION_MODE_REQUESTED + ' RIFIUTATO: il bot resta in PAPER TRADING');
+  }
+
+  server.listen(PORT, '0.0.0.0', function () {
+    console.log('====================================================');
+    console.log(' GEMINI BOT v' + VERSION + ' [PAPER] ATTIVO SULLA PORTA ' + PORT + ' (Istanza: ' + INSTANCE_ID + ')');
+    console.log(' Auth Token: ' + (DASHBOARD_TOKEN ? 'ATTIVO' : 'DISATTIVO (Accesso libero)'));
+    console.log(' Monitor ' + (MONITOR_INTERVAL_MS / 1000) + 's | Scanner ' + (SCAN_INTERVAL_MS / 1000) + 's | Prezzi: Jupiter + DexScreener fallback');
+    console.log(' Discovery: DexScreener profiles/boosts + GeckoTerminal new/trending | Score minimo ' + MIN_ENTRY_SCORE);
+    console.log('====================================================');
+
+    monitorTimer = setInterval(monitorTick, MONITOR_INTERVAL_MS);
+    scannerTimer = setInterval(scannerTick, SCAN_INTERVAL_MS);
+    monitorTick();
+    scannerTick();
+
+    if (TG_BOT_TOKEN && TG_CHAT_ID) {
+      dropTelegramPending().then(function () {
+        pollTelegramCommands();
+        tgTimer = setInterval(pollTelegramCommands, 4000);
+      });
+    }
+  });
+
+  process.on('SIGTERM', function () { gracefulShutdown('SIGTERM'); });
+  process.on('SIGINT', function () { gracefulShutdown('SIGINT'); });
+  process.on('unhandledRejection', function (r) {
+    console.error('[SYSTEM] unhandledRejection:', r && r.message ? r.message : r);
+  });
+}
+
+if (require.main === module) {
+  startup();
+} else {
+  module.exports = {
+    getState: function () { return state; },
+    setState: function (s) { state = s; },
+    setAdapter: function (a) { adapter = a; },
+    createInitialState: createInitialState,
+    loadState: loadState,
+    monitorTick: monitorTick,
+    scannerTick: scannerTick,
+    monitorPositions: monitorPositions,
+    handleRequest: handleRequest,
+    pollTelegramCommands: pollTelegramCommands,
+    dropTelegramPending: dropTelegramPending,
+    sendTelegramMessage: sendTelegramMessage,
+    cleanupSeenMints: cleanupSeenMints,
+    calcTotalEquity: calcTotalEquity,
+    buildStateResponse: buildStateResponse,
+    buildStatusText: buildStatusText,
+    buildFunnelText: buildFunnelText,
+    computeAnalytics: computeAnalytics,
+    cooldowns: cooldowns,
+    saveState: saveState,
+    isRunning: function () { return { monitor: isMonitorRunning, scanner: isScannerRunning }; },
+    // --- funzioni interne esposte per i test ---
+    pairMetrics: pairMetrics,
+    scorePair: scorePair,
+    evaluatePair: evaluatePair,
+    classifyRugReport: classifyRugReport,
+    runRugCheckAgent: runRugCheckAgent,
+    runSizerAgent: runSizerAgent,
+    runScannerAgent: runScannerAgent,
+    discoverMints: discoverMints,
+    evaluateExits: evaluateExits,
+    detectEmergency: detectEmergency,
+    ingestTick: ingestTick,
+    getRt: getRt,
+    posRt: posRt,
+    rugCache: rugCache,
+    discoveryPool: discoveryPool,
+    executeBuy: executeBuy,
+    executeSell: executeSell,
+    applyBuyFill: applyBuyFill,
+    applySellFill: applySellFill,
+    ExecutionAdapter: ExecutionAdapter,
+    PaperExecutionAdapter: PaperExecutionAdapter,
+    LiveSolanaExecutionAdapter: LiveSolanaExecutionAdapter,
+    reconcileBooks: reconcileBooks,
+    auditPosition: auditPosition,
+    normalizePosition: normalizePosition,
+    revalue: revalue,
+    resetSession: resetSession,
+    checkDrawdown: checkDrawdown,
+    gasTopup: gasTopup,
+    gasFreeSol: gasFreeSol,
+    txFeeSol: txFeeSol,
+    worstCaseSol: worstCaseSol,
+    exitReserveSol: exitReserveSol,
+    setSolPrice: setSolPrice,
+    fetchJson: fetchJson,
+    dsTokens: dsTokens,
+    jupiterPrices: jupiterPrices,
+    fetchMonitorData: fetchMonitorData,
+    netStats: netStats,
+    ENDPOINT_GAP_MS: ENDPOINT_GAP_MS,
+    parsePctText: parsePctText,
+    entriesInFlight: function () { return entriesInFlight; }
+  };
