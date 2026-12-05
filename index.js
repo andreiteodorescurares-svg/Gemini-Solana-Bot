@@ -3851,3 +3851,5 @@ if (require.main === module) {
     parsePctText: parsePctText,
     entriesInFlight: function () { return entriesInFlight; }
   };
+}
+
