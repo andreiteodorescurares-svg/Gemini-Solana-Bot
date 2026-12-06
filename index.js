@@ -1997,7 +1997,7 @@ function evaluatePair(mint, p, now, hint) {
 // Registra l esito di una valutazione nel funnel e nei log (con tetto ai log per ciclo)
 function recordEvaluation(mint, ev, scan, isRecheck) {
   const f = state.funnel;
-  rescanGap.set(mint, ev.retryMs ||
+  rescanGap.set(mint, ev.retryMs || RESCAN_AFTER_MS);
 if (ev.gatesPassed && !isRecheck) f.passedGates++;
   if (ev.ok) {
     lastReasons.delete(mint);
