@@ -9,6 +9,28 @@
 // ExecutionAdapter: oggi PaperExecutionAdapter, domani LiveSolanaExecutionAdapter (interfaccia gia
 // definita ma volutamente disattivata: un EXECUTION_MODE diverso da paper viene RIFIUTATO).
 //
+// NOVITA v3.1.1 HARDENING (architettura, /api/state, /api/reset, /health, comandi Telegram e index.html invariati)
+// Diagnosi dopo 2h47m di paper trading della v3.1.0 (1110 valutazioni, 2 ingressi, 2 perdite: MINT stop loss, GULFCAM rug):
+//  1. RUGCHECK: la whitelist RUG_LP_TRUSTED_DEX (pumpswap) scavalcava il dato esplicito di RugCheck "LP non bloccata".
+//     PumpSwap e permissionless: solo il pool canonico di migrazione da pump.fun ha la LP bruciata, un pool creato da un
+//     wallet qualsiasi no. Ora il dato RugCheck vince; la fiducia nella piattaforma vale solo se RugCheck non conosce la
+//     percentuale di LP bloccata E non segnala pochi LP provider. LP non bloccata + pochi provider = FATALE (LP_FEW_UNLOCKED).
+//     RUG_TRUST_OVERRIDES_LP=1 ripristina la vecchia fiducia, ma solo per mint pump.fun (suffisso pump) con piu LP provider.
+//  2. USCITA RUG REALISTICA: con liquidita misurata a 0 (pool svuotata) la vendita usava la liquidita d ingresso come
+//     riferimento e simulava un recupero ottimistico (circa -47% invece di -100%). Ora usa la liquidita reale misurata.
+//     Le perdite da rug sono contabilizzate a parte (rugLossPaid) e non gonfiano piu lo "slippage totale".
+//  3. DISCOVERY: i token valutati erano quasi tutti morti (84% scartato per liquidita) e ogni token veniva rivalutato circa 8
+//     volte. Nuove sorgenti gratuite Jupiter Tokens API v2 (recent e toptrending 5m, con pre-filtro sulla liquidita), liste
+//     DexScreener boosts/profiles rallentate (cambiano di rado), GeckoTerminal ridotto a 1 chiamata ogni 5 minuti (senza chiave
+//     condivide un limite di circa 5 chiamate al minuto per IP); con CG_DEMO_API_KEY (chiave Demo gratuita CoinGecko) usa
+//     l endpoint con chiave. Token con liquidita molto sotto soglia non si rivalutano per 5 o 20 minuti. Il funnel mostra
+//     anche i token unici valutati e separa i 429 reali dalle attese di cooldown.
+//  4. RETE: il monitor delle posizioni ha un canale DexScreener proprio (ds-monitor) con cooldown 429 breve, cosi i 429 dello
+//     scanner non spengono la protezione rug; cooldown 429 piu corti su ds-tokens (DexScreener ammette 300 richieste al minuto,
+//     il bot ne fa circa 2: i 429 sono transitori); lettura liquidita ogni 15s (prima 30s). Il prezzo SOL si legge da Jupiter
+//     (DexScreener solo come ripiego). Telegram usa il long polling (circa 500 chiamate invece di 2500). Il token della
+//     dashboard si confronta a tempo costante.
+//
 // NOVITA v3.1.0 PURE ASYMMETRIC & EARLY MOMENTUM (architettura, API e comandi Telegram invariati)
 // Diagnosi dopo 5,5 ore di paper trading della v3.0.0: win rate 18.2%, payoff 0.44, nessun TP1 toccato,
 // 7 trade su 11 chiusi dal time stop a 20m, ingressi su candele gia esplose, 3 rientri sullo stesso token,
@@ -84,6 +106,8 @@
 //  Base:      PORT, DASHBOARD_TOKEN, DATA_DIR, TG_BOT_TOKEN, TG_CHAT_ID (alias TELEGRAM_TOKEN,
 //             TELEGRAM_CHAT_ID), MONITOR_INTERVAL_MS (5000), SCAN_INTERVAL_MS (25000),
 //             JUPITER_PRICE_URL, JUPITER_API_KEY, EXECUTION_MODE (paper)
+//  Fonti:     CG_DEMO_API_KEY (alias COINGECKO_API_KEY, chiave Demo gratuita CoinGecko), ENABLE_JUP_DISCOVERY (1),
+//             ENABLE_GT_DISCOVERY (1), ENABLE_GT_TRENDING (0), LIQ_CHECK_MS (15000)
 //  Capitale:  START_EQUITY (40), MAX_POSITIONS (2), SIZE_PCT (0.18), MIN_TRADE_USD (2.5),
 //             DAILY_DD_PCT (20), HARD_FLOOR_PCT (55)
 //  Scanner:   MIN_LIQ_USD (15000), MIN_POOL_AGE_MIN (3), MAX_POOL_AGE_MIN (180), MIN_VOL5M_USD (1500),
@@ -94,7 +118,7 @@
 //             BUY_HEALTHY_LO_PCT (58), BUY_HEALTHY_HI_PCT (78), BUY_OVERBUY_START_PCT (85)
 //  RugCheck:  RUG_MAX_TOP1_PCT (30), RUG_MAX_TOP10_PCT (70), RUG_MIN_LP_LOCKED_PCT (50),
 //             RUG_MAX_POINTS (60), RUG_MAX_SCORE (4000), RUG_LP_GRACE_MIN (15),
-//             RUG_LP_TRUSTED_DEX (pumpswap)
+//             RUG_LP_TRUSTED_DEX (pumpswap), RUG_TRUST_OVERRIDES_LP (0)
 //  Uscite:    STOP_LOSS_MULT (0.80), TP1_MULT (1.75), TP1_PCT (60), TP2_MULT (3.5), TP2_PCT (25),
 //             TP3_MULT (8), TIME_STOP_MIN (60), TIME_STOP_MULT (1.03), TIME_STOP_HOLD_MULT (1.0),
 //             TIME_STOP_PEAK_FRESH_MIN (10)
@@ -117,7 +141,7 @@ const path = require('path');
 const crypto = require('crypto');
 const zlib = require('zlib');
 
-const VERSION = '3.1.0';
+const VERSION = '3.1.1';
 const NL = String.fromCharCode(10);
 const SQ = String.fromCharCode(39);
 const B58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
@@ -162,6 +186,22 @@ const JUPITER_PRICE_URL = envStr('JUPITER_PRICE_URL') || 'https://api.jup.ag/pri
 const JUPITER_API_KEY = envStr('JUPITER_API_KEY');
 const TG_BOT_TOKEN = envStr('TG_BOT_TOKEN', 'TELEGRAM_TOKEN');
 const TG_CHAT_ID = envStr('TG_CHAT_ID', 'TELEGRAM_CHAT_ID');
+
+// GeckoTerminal: senza chiave l endpoint pubblico condivide circa 5 chiamate al minuto per IP (da qui i 429 su Render).
+// Con la chiave Demo gratuita CoinGecko si usa lo stesso dato dall endpoint con chiave.
+const CG_API_KEY = envStr('CG_DEMO_API_KEY', 'COINGECKO_API_KEY');
+const GT_NEW_URL = CG_API_KEY
+  ? 'https://api.coingecko.com/api/v3/onchain/networks/solana/new_pools?page=1'
+  : 'https://api.geckoterminal.com/api/v2/networks/solana/new_pools?page=1';
+const GT_TRENDING_URL = CG_API_KEY
+  ? 'https://api.coingecko.com/api/v3/onchain/networks/solana/trending_pools?page=1'
+  : 'https://api.geckoterminal.com/api/v2/networks/solana/trending_pools?page=1';
+const GT_MULTI_URL = CG_API_KEY
+  ? 'https://api.coingecko.com/api/v3/onchain/networks/solana/pools/multi/'
+  : 'https://api.geckoterminal.com/api/v2/networks/solana/pools/multi/';
+const ENABLE_JUP_DISCOVERY = envBool('ENABLE_JUP_DISCOVERY', true);
+const ENABLE_GT_DISCOVERY = envBool('ENABLE_GT_DISCOVERY', true);
+const ENABLE_GT_TRENDING = envBool('ENABLE_GT_TRENDING', false);
 const DATA_DIR = envStr('DATA_DIR') || path.join(__dirname, 'data');
 const STATE_FILE = path.join(DATA_DIR, 'state.json');
 const STATE_BACKUP_FILE = path.join(DATA_DIR, 'state.json.bak');
@@ -229,6 +269,8 @@ const RUG_MAX_POINTS = envNum('RUG_MAX_POINTS', 60);
 const RUG_MAX_SCORE = envNum('RUG_MAX_SCORE', 4000);
 const RUG_LP_GRACE_MIN = envNum('RUG_LP_GRACE_MIN', 15);
 const RUG_LP_TRUSTED_DEX = envList('RUG_LP_TRUSTED_DEX', 'pumpswap');
+// 0 (default): se RugCheck riporta LP non bloccata il dato vince sulla whitelist. 1: vecchio comportamento, solo mint pump.fun.
+const RUG_TRUST_OVERRIDES_LP = envBool('RUG_TRUST_OVERRIDES_LP', false);
 const RUG_CACHE_OK_MS = 10 * 60 * 1000;
 const RUG_CACHE_BLOCK_MS = 10 * 60 * 1000;
 const RUG_CACHE_ERROR_MS = 45 * 1000;
@@ -307,7 +349,7 @@ const SOL_PRICE_MAX_AGE_MS = 120 * 1000;
 const RATE_LIMIT_COOLDOWN_MS = 30 * 1000;
 const RATE_LIMIT_MAX_COOLDOWN_MS = 5 * 60 * 1000;
 const MAX_QUEUE_WAIT_MS = 4000;
-const LIQ_CHECK_INTERVAL_MS = 30 * 1000;
+const LIQ_CHECK_INTERVAL_MS = Math.max(5000, Math.floor(envNum('LIQ_CHECK_MS', 15000)));
 const DS_FALLBACK_MIN_GAP_MS = 4 * 1000;
 const DS_FORCE_MIN_GAP_MS = 2500;
 const STATE_SAVE_INTERVAL_MS = 30 * 1000;
@@ -438,6 +480,7 @@ function emptyFunnel(now) {
     scans: 0,
     discovered: 0,
     evaluated: 0,
+    uniqueEvaluated: 0,
     noPair: 0,
     passedGates: 0,
     passedScore: 0,
@@ -473,6 +516,7 @@ function createInitialState() {
     mintCooldowns: {},
     feesPaid: 0,
     slippagePaid: 0,
+    rugLossPaid: 0,
     openPositions: [],
     closedTrades: [],
     equityHistory: [{ t: now, equity: START_EQUITY }],
@@ -769,6 +813,7 @@ function loadState() {
     mintCooldowns: parsed.mintCooldowns && typeof parsed.mintCooldowns === 'object' ? parsed.mintCooldowns : {},
     feesPaid: num(parsed.feesPaid),
     slippagePaid: num(parsed.slippagePaid),
+    rugLossPaid: num(parsed.rugLossPaid),
     gas: Object.assign({}, base.gas, parsed.gas || {}),
     funnel: mergeFunnel(base.funnel, parsed.funnel),
     recentRejects: Array.isArray(parsed.recentRejects) ? parsed.recentRejects.slice(0, REJECTS_MAX) : []
@@ -835,7 +880,9 @@ const ENDPOINT_GAP_MS = {
   'ds-boosts': 1200,
   'ds-tokens': 350,
   'rugcheck': 700,
-  'gecko': 4000
+  'gecko': 4000,
+  'jup-tokens': 2500,
+  'ds-monitor': 400
 };
 
 function netState(key) {
@@ -846,13 +893,14 @@ function netState(key) {
 }
 
 function endpointKey(url) {
+  if (url.indexOf('/tokens/v2/') >= 0) return 'jup-tokens';
   if (url.indexOf(JUPITER_PRICE_URL) === 0 || url.indexOf('jup.ag') >= 0) return 'jupiter';
   if (url.indexOf('token-boosts') >= 0) return 'ds-boosts';
   if (url.indexOf('token-profiles') >= 0) return 'ds-profiles';
   if (url.indexOf('/latest/dex/tokens/') >= 0 || url.indexOf('/tokens/v1/') >= 0) return 'ds-tokens';
   if (url.indexOf('rugcheck.xyz') >= 0) return 'rugcheck';
   if (url.indexOf('api.telegram.org') >= 0) return 'telegram';
-  if (url.indexOf('geckoterminal.com') >= 0) return 'gecko';
+  if (url.indexOf('geckoterminal.com') >= 0 || url.indexOf('api.coingecko.com') >= 0) return 'gecko';
   return 'other';
 }
 
@@ -904,8 +952,15 @@ function retryAfterMs(res) {
   return Number.isFinite(when) ? clamp(when - Date.now(), 0, RATE_LIMIT_MAX_COOLDOWN_MS) : 0;
 }
 
-function backoff429(streak) {
-  const ms = Math.min(RATE_LIMIT_MAX_COOLDOWN_MS, RATE_LIMIT_COOLDOWN_MS * Math.pow(2, Math.max(0, streak - 1)));
+// Cooldown 429 per endpoint. DexScreener ammette 300 richieste al minuto sugli endpoint dei token e il bot ne fa circa 2:
+// i 429 sono transitori (egress condiviso), quindi blackout lunghi fanno solo danni; il monitor ha un canale a parte.
+const RL_BASE_BY_KEY = { 'ds-tokens': 8000, 'ds-monitor': 5000 };
+const RL_MAX_BY_KEY = { 'ds-tokens': 60000, 'ds-monitor': 20000 };
+
+function backoff429(streak, key) {
+  const base = RL_BASE_BY_KEY[key] || RATE_LIMIT_COOLDOWN_MS;
+  const cap = RL_MAX_BY_KEY[key] || RATE_LIMIT_MAX_COOLDOWN_MS;
+  const ms = Math.min(cap, base * Math.pow(2, Math.max(0, streak - 1)));
   return Math.round(ms * (0.85 + Math.random() * 0.3));
 }
 
@@ -929,9 +984,9 @@ function cooldownError(key, until) {
 }
 
 async function fetchJson(url, timeoutMs, extraHeaders, opts) {
-  const key = endpointKey(url);
-  const st = netState(key);
   const o = opts || {};
+  const key = o.key || endpointKey(url);
+  const st = netState(key);
   const maxRetries = Math.max(0, Math.floor(num(o.retries)));
   for (let attempt = 0; ; attempt++) {
     if ((st.until || 0) > Date.now()) throw cooldownError(key, st.until);
@@ -946,7 +1001,7 @@ async function fetchJson(url, timeoutMs, extraHeaders, opts) {
       if (res.status === 429) {
         st.rl++;
         st.rlStreak++;
-        const wait = retryAfterMs(res) || backoff429(st.rlStreak);
+        const wait = retryAfterMs(res) || backoff429(st.rlStreak, key);
         setCooldown(key, wait);
         noteRateLimit(key, wait);
         throw makeNetError('HTTP 429 ' + key, { status: 429, endpoint: key });
@@ -986,7 +1041,7 @@ function pairLiq(p) {
 
 // Mappa mint -> miglior coppia Solana (maggiore liquidita) da DexScreener.
 // Endpoint principale /latest/dex/tokens, fallback automatico su /tokens/v1/solana.
-async function dsTokens(mints) {
+async function dsTokens(mints, netKey) {
   const best = new Map();
   for (let i = 0; i < mints.length; i += 30) {
     const chunk = mints.slice(i, i + 30);
@@ -998,7 +1053,7 @@ async function dsTokens(mints) {
     let lastErr = null;
     for (let u = 0; u < urls.length && pairs === null; u++) {
       try {
-        const data = await fetchJson(urls[u], 9000, null, { retries: u === 0 ? 1 : 0 });
+        const data = await fetchJson(urls[u], 9000, null, { retries: u === 0 ? 1 : 0, key: netKey });
         if (Array.isArray(data)) pairs = data;
         else if (data && Array.isArray(data.pairs)) pairs = data.pairs;
         else pairs = [];
@@ -1055,6 +1110,16 @@ function getSolUsd() {
 
 async function refreshSolPriceIfStale() {
   if (Date.now() - solPriceAt < SOL_PRICE_MAX_AGE_MS) return;
+  // Jupiter per primo (nessun 429 osservato); DexScreener solo come ripiego
+  try {
+    const jp = await jupiterPrices([SOL_MINT]);
+    if (jp.has(SOL_MINT)) {
+      setSolPrice(jp.get(SOL_MINT));
+      return;
+    }
+  } catch (err) {
+    noteSourceError('jupiter', err);
+  }
   try {
     const m = await dsTokens([SOL_MINT]);
     const p = m.get(SOL_MINT);
@@ -1064,12 +1129,17 @@ async function refreshSolPriceIfStale() {
   }
 }
 
+// Header per GeckoTerminal: con chiave Demo CoinGecko si usa x-cg-demo-api-key, altrimenti la versione API pubblica
+function gtHeaders() {
+  if (CG_API_KEY) return { 'Accept': 'application/json', 'x-cg-demo-api-key': CG_API_KEY };
+  return { 'Accept': 'application/json;version=20230302' };
+}
+
 // Statistiche wallet unici (5m) da GeckoTerminal per un gruppo di pool: Map pool -> {buyers, sellers, ...}
 async function gtPoolStats(poolAddrs) {
   const out = new Map();
   if (poolAddrs.length === 0) return out;
-  const data = await fetchJson('https://api.geckoterminal.com/api/v2/networks/solana/pools/multi/' + poolAddrs.join(','), 8000,
-    { 'Accept': 'application/json;version=20230302' });
+  const data = await fetchJson(GT_MULTI_URL + poolAddrs.join(','), 8000, gtHeaders());
   const list = data && Array.isArray(data.data) ? data.data : [];
   for (let i = 0; i < list.length; i++) {
     const attrs = list[i] && list[i].attributes ? list[i].attributes : {};
@@ -1116,7 +1186,7 @@ async function fetchMonitorData(mints, forceLiq) {
     if (fallbackDue) lastDsFallbackAt = now;
     if (forceLiq) lastDsForceAt = now;
     try {
-      const ds = await dsTokens(mints);
+      const ds = await dsTokens(mints, 'ds-monitor');
       lastLiqCheckAt = now;
       for (let i = 0; i < mints.length; i++) {
         const p = ds.get(mints[i]);
@@ -1218,7 +1288,7 @@ function buildFunnelText() {
   const f = state.funnel;
   const lines = [];
   lines.push('FUNNEL SCANNER (da ' + new Date(f.since).toISOString().slice(0, 16).replace('T', ' ') + ' UTC)');
-  lines.push('Valutati ' + f.evaluated + ' | senza coppia ' + f.noPair + ' | gate ok ' + f.passedGates +
+  lines.push('Valutati ' + f.evaluated + ' (token unici ' + num(f.uniqueEvaluated) + ') | senza coppia ' + f.noPair + ' | gate ok ' + f.passedGates +
     ' | score ok ' + f.passedScore + ' | ingressi ' + f.entries);
   lines.push('Scarto principale (primo gate fallito):');
   const top = topEntries(f.reasons, 8);
@@ -1236,7 +1306,7 @@ function buildFunnelText() {
     lines.push('Sorgenti discovery:');
     for (let k = 0; k < srcKeys.length; k++) {
       const s = f.sources[srcKeys[k]];
-      lines.push(' ' + srcKeys[k] + ' ok ' + num(s.ok) + ' err ' + num(s.err) + ' 429 ' + num(s.rl) + ' ultimo ' + num(s.last) + ' nuovi ' + num(s.fresh));
+      lines.push(' ' + srcKeys[k] + ' ok ' + num(s.ok) + ' err ' + num(s.err) + ' 429 ' + num(s.rl) + ' attesa ' + num(s.skip) + ' ultimo ' + num(s.last) + ' nuovi ' + num(s.fresh));
     }
   }
   const l = f.last;
@@ -1270,7 +1340,7 @@ function buildStatusText() {
   lines.push('Hard floor ' + usd(a.floorUsd) + ' (margine ' + usd(a.floorMarginUsd) + ')');
   lines.push('Posizioni: ' + state.openPositions.length + '/' + MAX_POSITIONS + ' | Gas SOL: ' + num(g.sol).toFixed(4) +
     ' (libero ' + gasFreeSol().toFixed(4) + ')');
-  lines.push('Fee: ' + usd(state.feesPaid) + ' | Slippage: ' + usd(state.slippagePaid));
+  lines.push('Fee: ' + usd(state.feesPaid) + ' | Slippage: ' + usd(state.slippagePaid) + ' | Perdite rug: ' + usd(state.rugLossPaid));
   lines.push('--- Performance (' + a.closed + ' trade chiusi) ---');
   lines.push('Win Rate: ' + a.winRate.toFixed(1) + '% (' + state.stats.wins + 'W / ' + state.stats.losses + 'L)');
   lines.push('Profit Factor: ' + a.profitFactorText);
@@ -1372,8 +1442,8 @@ async function pollTelegramCommands() {
   if (!TG_BOT_TOKEN || !TG_CHAT_ID || isTgPolling || shuttingDown) return;
   isTgPolling = true;
   try {
-    const url = 'https://api.telegram.org/bot' + TG_BOT_TOKEN + '/getUpdates?offset=' + (tgLastUpdateId + 1) + '&timeout=0';
-    const data = await fetchJson(url, 5000);
+    const url = 'https://api.telegram.org/bot' + TG_BOT_TOKEN + '/getUpdates?offset=' + (tgLastUpdateId + 1) + '&timeout=20';
+    const data = await fetchJson(url, 30000);
     if (!data || !data.ok || !Array.isArray(data.result)) return;
 
     for (let i = 0; i < data.result.length; i++) {
@@ -1533,13 +1603,20 @@ function cleanupSeenMints() {
 // ---------------------------------------------------------------------------
 // Ogni sorgente viene interrogata solo quando e dovuta (every) e quando non e in cooldown 429.
 // I mint si accumulano in discoveryPool (TTL 20 minuti): un token visto da piu sorgenti ha priorita.
-const DISCOVERY_SOURCES = [
-  { key: 'ds-profiles', url: 'https://api.dexscreener.com/token-profiles/latest/v1', every: 25000, kind: 'ds' },
-  { key: 'ds-boosts', url: 'https://api.dexscreener.com/token-boosts/latest/v1', every: 30000, kind: 'ds' },
-  { key: 'ds-boosts-top', url: 'https://api.dexscreener.com/token-boosts/top/v1', every: 120000, kind: 'ds' },
-  { key: 'gt-new', url: 'https://api.geckoterminal.com/api/v2/networks/solana/new_pools?page=1', every: 90000, kind: 'gt' },
-  { key: 'gt-trending', url: 'https://api.geckoterminal.com/api/v2/networks/solana/trending_pools?page=1', every: 120000, kind: 'gt' }
-];
+const DISCOVERY_SOURCES = [];
+if (ENABLE_JUP_DISCOVERY) {
+  // Jupiter Tokens API v2: token con prima pool recente e token con maggior movimento di prezzo a 5 minuti
+  DISCOVERY_SOURCES.push({ key: 'jup-recent', url: 'https://api.jup.ag/tokens/v2/recent', every: 60000, kind: 'jup' });
+  DISCOVERY_SOURCES.push({ key: 'jup-trend5m', url: 'https://api.jup.ag/tokens/v2/toptrending/5m?limit=60', every: 75000, kind: 'jup' });
+}
+// Le liste DexScreener cambiano di rado (limite 60 richieste al minuto): inutile interrogarle ogni 25-30 secondi
+DISCOVERY_SOURCES.push({ key: 'ds-profiles', url: 'https://api.dexscreener.com/token-profiles/latest/v1', every: 90000, kind: 'ds' });
+DISCOVERY_SOURCES.push({ key: 'ds-boosts', url: 'https://api.dexscreener.com/token-boosts/latest/v1', every: 90000, kind: 'ds' });
+DISCOVERY_SOURCES.push({ key: 'ds-boosts-top', url: 'https://api.dexscreener.com/token-boosts/top/v1', every: 300000, kind: 'ds' });
+if (ENABLE_GT_DISCOVERY) {
+  DISCOVERY_SOURCES.push({ key: 'gt-new', url: GT_NEW_URL, every: 300000, kind: 'gt' });
+  if (ENABLE_GT_TRENDING) DISCOVERY_SOURCES.push({ key: 'gt-trending', url: GT_TRENDING_URL, every: 900000, kind: 'gt' });
+}
 
 // Lista DexScreener (profiles/boosts): elementi {chainId, tokenAddress}
 function parseDsList(list) {
@@ -1548,6 +1625,21 @@ function parseDsList(list) {
   for (let i = 0; i < list.length; i++) {
     const it = list[i];
     if (it && it.chainId === 'solana' && isMint(it.tokenAddress)) out.push({ mint: it.tokenAddress, hint: null });
+  }
+  return out;
+}
+
+// Lista Jupiter Tokens API v2: array di token {id: mint, liquidity, stats5m, ...}. Pre-filtro: se la liquidita e nota e
+// molto sotto soglia il token e morto e non vale una richiesta a DexScreener.
+function parseJupTokens(list) {
+  const out = [];
+  if (!Array.isArray(list)) return out;
+  for (let i = 0; i < list.length; i++) {
+    const it = list[i] || {};
+    if (!isMint(it.id) || QUOTE_OK[it.id]) continue;
+    const liq = num(it.liquidity);
+    if (liq > 0 && liq < MIN_LIQ_USD * 0.5) continue;
+    out.push({ mint: it.id, hint: null });
   }
   return out;
 }
@@ -1594,7 +1686,9 @@ async function discoverMints() {
   if (due.length > 0) {
     const results = await Promise.allSettled(due.map(function (s) {
       discoverySrc[s.key].lastTry = now;
-      const headers = s.kind === 'gt' ? { 'Accept': 'application/json;version=20230302' } : null;
+      let headers = null;
+      if (s.kind === 'gt') headers = gtHeaders();
+      else if (s.kind === 'jup' && JUPITER_API_KEY) headers = { 'x-api-key': JUPITER_API_KEY };
       return fetchJson(s.url, 8000, headers);
     }));
     for (let i = 0; i < results.length; i++) {
@@ -1605,7 +1699,9 @@ async function discoverMints() {
         const err = results[i].reason;
         if (isRateLimited(err)) {
           limited++;
-          fs0.rl++;
+          // attesa di cooldown (nessuna chiamata partita) separata dai 429 realmente ricevuti
+          if (err && err.code === 'COOLDOWN') fs0.skip = num(fs0.skip) + 1;
+          else fs0.rl++;
         } else {
           fs0.err++;
         }
@@ -1614,7 +1710,10 @@ async function discoverMints() {
       }
       okCount++;
       fs0.ok++;
-      const items = src.kind === 'gt' ? parseGtPools(results[i].value) : parseDsList(results[i].value);
+      let items;
+      if (src.kind === 'gt') items = parseGtPools(results[i].value);
+      else if (src.kind === 'jup') items = parseJupTokens(results[i].value);
+      else items = parseDsList(results[i].value);
       fs0.last = items.length;
       let fresh = 0;
       for (let k = 0; k < items.length; k++) {
@@ -1778,7 +1877,9 @@ function evaluatePair(mint, p, now, hint) {
     fail('QUOTE', 'quote token non ammesso (' + String((p.quoteToken && p.quoteToken.symbol) || '?') + ')', 600000);
   }
   if (m.liqUsd < MIN_LIQ_USD) {
-    fail('LIQ', 'liquidita ' + usd(m.liqUsd, 0) + ' < ' + usd(MIN_LIQ_USD, 0), 120000);
+    // molto sotto soglia (< 40%): token morto o ancora in bonding curve, inutile rivalutarlo ogni 2 minuti
+    const liqRetry = m.liqUsd < MIN_LIQ_USD * 0.4 ? ((m.ageMin >= 0 && m.ageMin < 30) ? 5 * 60 * 1000 : 20 * 60 * 1000) : 120000;
+    fail('LIQ', 'liquidita ' + usd(m.liqUsd, 0) + ' < ' + usd(MIN_LIQ_USD, 0), liqRetry);
   }
   if (m.ageMin < 0) {
     fail('AGE', 'eta pool non disponibile', 300000);
@@ -1896,8 +1997,8 @@ function evaluatePair(mint, p, now, hint) {
 // Registra l esito di una valutazione nel funnel e nei log (con tetto ai log per ciclo)
 function recordEvaluation(mint, ev, scan, isRecheck) {
   const f = state.funnel;
-  rescanGap.set(mint, ev.retryMs || RESCAN_AFTER_MS);
-  if (ev.gatesPassed && !isRecheck) f.passedGates++;
+  rescanGap.set(mint, ev.retryMs ||
+if (ev.gatesPassed && !isRecheck) f.passedGates++;
   if (ev.ok) {
     lastReasons.delete(mint);
     return;
@@ -1958,7 +2059,8 @@ async function runScannerAgent() {
     const passed = [];
     for (let i = 0; i < fresh.length; i++) {
       const mint = fresh[i];
-      if (!Object.prototype.hasOwnProperty.call(state.seenMints, mint)) state.stats.scanned++;
+      const firstTime = !Object.prototype.hasOwnProperty.call(state.seenMints, mint);
+      if (firstTime) state.stats.scanned++;
       state.seenMints[mint] = now;
       const p = best.get(mint);
       if (!p) {
@@ -1969,6 +2071,7 @@ async function runScannerAgent() {
       }
       scan.evaluated++;
       f.evaluated++;
+      if (firstTime) f.uniqueEvaluated = num(f.uniqueEvaluated) + 1;
       const entry = discoveryPool.get(mint);
       const hint = entry ? entry.hint : null;
       const ev = evaluatePair(mint, p, now, hint);
@@ -1998,7 +2101,7 @@ async function runScannerAgent() {
               if (!ev2.ok) {
                 recordEvaluation(c.mint, ev2, scan, true);
                 continue;
-}
+              }
               candidates.push(ev2.cand);
             } else {
               candidates.push(c);
@@ -2191,16 +2294,28 @@ function classifyRugReport(report, ctx) {
 
   // --- LP: bloccata/bruciata? ---
   const lpTrusted = RUG_LP_TRUSTED_DEX.indexOf(dex) >= 0;
+  const fewProviders = out.warns.indexOf('LP_PROVIDERS_FEW') >= 0;
+  const pumpOrigin = String(c.mint || '').slice(-4) === 'pump';
   let locked = null;
   if (lockedKnown) locked = lockedRaw;
   else if (lpUnlockedPct !== null) locked = 100 - lpUnlockedPct;
   out.lockedPct = locked;
+  // Fiducia nella piattaforma (es. pumpswap): PumpSwap e permissionless, solo il pool canonico di migrazione da pump.fun
+  // ha la LP bruciata. La fiducia vale solo se RugCheck NON sa la percentuale di LP bloccata e un solo wallet non detiene
+  // la LP (pochi provider). Se RugCheck riporta esplicitamente LP non bloccata, il dato vince (RUG_TRUST_OVERRIDES_LP=1
+  // ripristina la vecchia fiducia, ma solo per mint pump.fun).
+  const trustOk = lpTrusted && !fewProviders && (locked === null || (RUG_TRUST_OVERRIDES_LP && pumpOrigin));
+  const lpPendingYoung = locked !== null && locked <= 0.0001 && young;
   let lpConcern = false;
   if (lpFlag || (lockedKnown && lockedRaw < RUG_MIN_LP_LOCKED_PCT)) {
     if (locked !== null && locked >= RUG_MIN_LP_LOCKED_PCT) {
       warn('LP_PARTIAL', 6);
-    } else if (lpTrusted) {
+    } else if (trustOk) {
       warn('LP_TRUSTED_PLATFORM', 5);
+    } else if (fewProviders && !lpPendingYoung) {
+      // LP non verificata in mano a pochi wallet: ritiro dell intera liquidita in una sola transazione
+      fatal('LP_FEW_UNLOCKED');
+      lpConcern = true;
     } else if (locked !== null && locked <= 0.0001 && young) {
       out.pendingWhy = 'LP_NOT_INDEXED';
       lpConcern = true;
@@ -2253,7 +2368,7 @@ async function runRugCheckAgent(candidate) {
   try {
     const report = await fetchJson('https://api.rugcheck.xyz/v1/tokens/' + candidate.mint + '/report/summary', 7000, null, { retries: 1 });
     if (!report || typeof report !== 'object' || !Array.isArray(report.risks)) throw new Error('risposta non valida');
-    res = rugResult(classifyRugReport(report, { ageMin: candidate.ageMin, dex: candidate.dex }), { score: num(report.score) });
+    res = rugResult(classifyRugReport(report, { ageMin: candidate.ageMin, dex: candidate.dex, mint: candidate.mint }), { score: num(report.score) });
     ttl = res.verdict === 'PASS' ? RUG_CACHE_OK_MS : (res.verdict === 'BLOCK' ? RUG_CACHE_BLOCK_MS : RUG_CACHE_PENDING_MS);
   } catch (err) {
     if (err && err.status === 404) {
@@ -2861,7 +2976,8 @@ async function executeSell(pos, pctOfOriginal, reason, opts, sid) {
     // gas: una uscita deve sempre poter essere pagata (ricarica forzata se serve)
     if (num(state.gas.sol) < worstCaseSol(urgent)) gasTopup(Math.max(GAS_TOPUP_SOL, worstCaseSol(urgent)), 'forzata per una uscita');
 
-    const liqRef = pos.liqUsd > 0 ? pos.liqUsd : pos.entryLiqUsd;
+    // liquidita REALE se gia misurata (anche 0 = pool svuotata); solo senza alcuna misura si usa quella d ingresso
+    const liqRef = pos.lastLiqAt > 0 ? Math.max(0, num(pos.liqUsd)) : pos.entryLiqUsd;
     const quote = await adapter.getQuote({
       side: 'sell', mint: pos.mint, ticker: pos.ticker, amountTokens: tokensToSell, midPrice: pos.currentPrice,
       liqUsd: liqRef, decimals: pos.decimals, slippageBps: urgent ? URGENT_SLIPPAGE_BPS : EXIT_SLIPPAGE_BPS,
@@ -2906,7 +3022,9 @@ function applySellFill(pos, fill, reason, o) {
 
   state.availableCash += net;
   state.feesPaid += fees;
-  state.slippagePaid += fill.slippageUsd;
+  // uscita d emergenza per rug: la perdita di valore NON e slippage di esecuzione, si contabilizza a parte
+  if (o && o.rug) state.rugLossPaid = num(state.rugLossPaid) + fill.slippageUsd;
+  else state.slippagePaid += fill.slippageUsd;
   pos.feesUsd += fees;
   pos.slippageUsd += fill.slippageUsd;
   pos.realizedPartialUsd += net;
@@ -3245,7 +3363,7 @@ async function runExitIntents(pos, intents, sid) {
       if (it.flag) applyFlag(pos, it.flag);
       continue;
     }
-    const res = await executeSell(pos, it.pct, it.reason, { urgent: it.urgent, extraSlipPct: it.extraSlipPct, flag: it.flag }, sid);
+    const res = await executeSell(pos, it.pct, it.reason, { urgent: it.urgent, extraSlipPct: it.extraSlipPct, flag: it.flag, rug: it.kind === 'RUG' }, sid);
     if (!res.ok || res.closed) return;
   }
 }
@@ -3523,11 +3641,17 @@ function queryParam(url, name) {
   return '';
 }
 
+function safeEqual(a, b) {
+  const x = Buffer.from(String(a));
+  const y = Buffer.from(String(b));
+  return x.length === y.length && crypto.timingSafeEqual(x, y);
+}
+
 function checkAuth(req) {
   if (!DASHBOARD_TOKEN) return true;
   const authHeader = String(req.headers['authorization'] || '');
   const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-  return token === DASHBOARD_TOKEN || queryParam(req.url, 'token') === DASHBOARD_TOKEN;
+  return safeEqual(token, DASHBOARD_TOKEN) || safeEqual(queryParam(req.url, 'token'), DASHBOARD_TOKEN);
 }
 
 function corsHeaders(extra) {
@@ -3590,6 +3714,7 @@ function buildStateResponse() {
     drawdownPct: round(drawdownPct, 2),
     feesPaid: round(state.feesPaid, 4),
     slippagePaid: round(state.slippagePaid, 4),
+    rugLossPaid: round(state.rugLossPaid, 4),
     config: {
       maxPositions: MAX_POSITIONS,
       sizePct: SIZE_PCT,
@@ -3834,7 +3959,7 @@ function startup() {
     console.log(' GEMINI BOT v' + VERSION + ' [PAPER] ATTIVO SULLA PORTA ' + PORT + ' (Istanza: ' + INSTANCE_ID + ')');
     console.log(' Auth Token: ' + (DASHBOARD_TOKEN ? 'ATTIVO' : 'DISATTIVO (Accesso libero)'));
     console.log(' Monitor ' + (MONITOR_INTERVAL_MS / 1000) + 's | Scanner ' + (SCAN_INTERVAL_MS / 1000) + 's | Prezzi: Jupiter + DexScreener fallback');
-    console.log(' Discovery: DexScreener profiles/boosts + GeckoTerminal new/trending | Score minimo ' + MIN_ENTRY_SCORE);
+    console.log(' Discovery: Jupiter recent/trending + DexScreener profiles/boosts + GeckoTerminal new' + (CG_API_KEY ? ' (chiave Demo)' : ' (senza chiave)') + ' | Score minimo ' + MIN_ENTRY_SCORE);
     console.log('====================================================');
 
     monitorTimer = setInterval(monitorTick, MONITOR_INTERVAL_MS);
@@ -3924,6 +4049,8 @@ if (require.main === module) {
     netStats: netStats,
     ENDPOINT_GAP_MS: ENDPOINT_GAP_MS,
     parsePctText: parsePctText,
+    parseJupTokens: parseJupTokens,
+    backoff429: backoff429,
     entriesInFlight: function () { return entriesInFlight; }
   };
 }
