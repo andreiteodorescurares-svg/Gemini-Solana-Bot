@@ -1,13 +1,34 @@
 'use strict';
 
 // ============================================================================
-// GEMINI BOT v3 - Paper trading ad alta asimmetria su Solana (architettura Execution Adapter)
+// GEMINI BOT v3.1 PURE ASYMMETRIC & EARLY MOMENTUM - Paper trading ad alta asimmetria su Solana (architettura Execution Adapter)
 // Node.js >= 18, zero dipendenze esterne (solo moduli nativi: http, fs, path, crypto, zlib)
 //
 // MODALITA: 100% PAPER TRADING. Nessuna chiave privata, nessuna transazione reale.
 // Tutta la parte decisionale (Scanner, Risk/Rug, Sizer, Exit Engine) parla con un solo
 // ExecutionAdapter: oggi PaperExecutionAdapter, domani LiveSolanaExecutionAdapter (interfaccia gia
 // definita ma volutamente disattivata: un EXECUTION_MODE diverso da paper viene RIFIUTATO).
+//
+// NOVITA v3.1.0 PURE ASYMMETRIC & EARLY MOMENTUM (architettura, API e comandi Telegram invariati)
+// Diagnosi dopo 5,5 ore di paper trading della v3.0.0: win rate 18.2%, payoff 0.44, nessun TP1 toccato,
+// 7 trade su 11 chiusi dal time stop a 20m, ingressi su candele gia esplose, 3 rientri sullo stesso token,
+// fee + slippage oltre il 20% del drawdown e 105 errori HTTP 429 su 131 chiamate GeckoTerminal.
+//  1. USCITE FREE-ROLL + RUNNER: TP1 a 1.75x vende il 60% (0.60 x 1.75 = 1.05 volte l esborso, lordo di
+//     fee e slippage di uscita: il 40% residuo corre a rischio quasi zero), TP2 a 3.5x vende il 25%, il
+//     15% resta moonbag fino a TP3 (8x) senza tetto. Trailing T1 72% del picco con floor 1.05x, T2 65%
+//     con floor 2.20x, T3 55% con floor 4.50x. Stop loss a 0.80 (-20% nominale: con impact, slippage
+//     urgente e fee la perdita netta reale resta intorno a -25%/-27%).
+//  2. TIME STOP INTELLIGENTE: 60 minuti e mult < 1.03, ma NON scatta se il prezzo e in pareggio o sopra
+//     (mult >= 1.0) oppure se il token ha aggiornato il picco negli ultimi 10 minuti (rt.lastPeakAt).
+//  3. SCANNER ANTI-FOMO: gate piu stretti (liquidita >= $15.000, eta pool <= 180m, candela 5m <= +35%,
+//     1h <= +160%), punteggio ricalibrato (acc 25, buy 20, liq 15, mom 10, turn 8, fdv 8, flow 8, eta 6),
+//     buy ratio premiato nella fascia 58%-78% con penalita overbuy (fino a -10) sopra l 85%, soglia 55,
+//     drift massimo d ingresso +12% per non scartare i breakout genuini durante la latenza della quote.
+//  4. ANTI-REENTRY E SIZER: cooldown di 2 ore dopo TP, trailing e time stop, size base 18% con floor di
+//     $2.50 (se la cassa lo consente) per ridurre il peso percentuale delle fee fisse di rete.
+//  5. GECKOTERMINAL: gt-new ogni 90s, gt-trending ogni 120s, spaziatura minima di 4s tra le chiamate,
+//     statistiche wallet unici solo per i 2 migliori candidati gia sopra gate e punteggio minimo.
+//  6. AUDIT: log e notifica Telegram di EXIT riportano picco, durata in minuti e score d ingresso.
 //
 // PERCHE LA v2 FACEVA 0 TRADE (analisi con stime e ipotesi dichiarate)
 //  - Pump.fun -> PumpSwap/Raydium: la pool migrata ha circa 85 SOL lato quote, quindi liquidita
@@ -63,18 +84,20 @@
 //  Base:      PORT, DASHBOARD_TOKEN, DATA_DIR, TG_BOT_TOKEN, TG_CHAT_ID (alias TELEGRAM_TOKEN,
 //             TELEGRAM_CHAT_ID), MONITOR_INTERVAL_MS (5000), SCAN_INTERVAL_MS (25000),
 //             JUPITER_PRICE_URL, JUPITER_API_KEY, EXECUTION_MODE (paper)
-//  Capitale:  START_EQUITY (40), MAX_POSITIONS (2), SIZE_PCT (0.15), MIN_TRADE_USD (1.5),
+//  Capitale:  START_EQUITY (40), MAX_POSITIONS (2), SIZE_PCT (0.18), MIN_TRADE_USD (2.5),
 //             DAILY_DD_PCT (20), HARD_FLOOR_PCT (55)
-//  Scanner:   MIN_LIQ_USD (12000), MIN_POOL_AGE_MIN (3), MAX_POOL_AGE_MIN (360), MIN_VOL5M_USD (1500),
+//  Scanner:   MIN_LIQ_USD (15000), MIN_POOL_AGE_MIN (3), MAX_POOL_AGE_MIN (180), MIN_VOL5M_USD (1500),
 //             MIN_TURNOVER_5M (0.04), MIN_TX_5M (8), MIN_BUY_RATIO_HARD (52), MIN_VOL_ACCEL_HARD (0.8),
-//             MIN_M5_CHANGE_PCT (0.5), MAX_M5_CHANGE_PCT (120), MAX_H1_CHANGE_PCT (500),
+//             MIN_M5_CHANGE_PCT (0.5), MAX_M5_CHANGE_PCT (35), MAX_H1_CHANGE_PCT (160),
 //             MAX_FDV_LIQ_HARD (60), MAX_AVG_TX_LIQ_FRAC (0.15), MAX_TURNOVER_5M (6),
-//             HONEY_MIN_TX (20), HONEY_MAX_SELL_PCT (2), MIN_ENTRY_SCORE (52), ENABLE_GT_MAKERS (1)
+//             HONEY_MIN_TX (20), HONEY_MAX_SELL_PCT (2), MIN_ENTRY_SCORE (55), ENABLE_GT_MAKERS (1),
+//             BUY_HEALTHY_LO_PCT (58), BUY_HEALTHY_HI_PCT (78), BUY_OVERBUY_START_PCT (85)
 //  RugCheck:  RUG_MAX_TOP1_PCT (30), RUG_MAX_TOP10_PCT (70), RUG_MIN_LP_LOCKED_PCT (50),
 //             RUG_MAX_POINTS (60), RUG_MAX_SCORE (4000), RUG_LP_GRACE_MIN (15),
 //             RUG_LP_TRUSTED_DEX (pumpswap)
-//  Uscite:    STOP_LOSS_MULT (0.75), TP1_MULT (2), TP1_PCT (50), TP2_MULT (4), TP2_PCT (35),
-//             TP3_MULT (8), TIME_STOP_MIN (20), TIME_STOP_MULT (1.2)
+//  Uscite:    STOP_LOSS_MULT (0.80), TP1_MULT (1.75), TP1_PCT (60), TP2_MULT (3.5), TP2_PCT (25),
+//             TP3_MULT (8), TIME_STOP_MIN (60), TIME_STOP_MULT (1.03), TIME_STOP_HOLD_MULT (1.0),
+//             TIME_STOP_PEAK_FRESH_MIN (10)
 //  Rug live:  LIQ_DRAIN_RATIO (0.45), FLASH_DROP_PCT (35), INSTANT_CRASH_PCT (50), NO_BID_MS (30000),
 //             SPIKE_UP_PCT (100)
 //  Esecuzione: BASE_FEE_SOL (0.000005), PRIORITY_FEE_SOL (0.00005), JITO_TIP_SOL (0.0001),
@@ -83,7 +106,7 @@
 //             GAS_AUTO_TOPUP (1), GAS_TOPUP_SOL (0.05), SOL_PRICE_FALLBACK_USD (150),
 //             FEE_SWAP_PCT (0.25), BASE_SLIPPAGE_PCT (0.8), ENTRY_SLIPPAGE_BPS (400),
 //             EXIT_SLIPPAGE_BPS (1500), URGENT_SLIPPAGE_BPS (9000), MAX_ENTRY_IMPACT_PCT (3),
-//             ENTRY_MAX_DRIFT_UP_PCT (8), ENTRY_MAX_DRIFT_DOWN_PCT (15),
+//             ENTRY_MAX_DRIFT_UP_PCT (12), ENTRY_MAX_DRIFT_DOWN_PCT (15),
 //             PAPER_FILL_JITTER_PCT (0.35), PAPER_TX_FAIL_PCT (2), PAPER_REVERT_PCT (1),
 //             FEE_NETWORK_USD (0 = disattivato; se > 0 sostituisce il modello SOL con una fee fissa)
 // ============================================================================
@@ -94,7 +117,7 @@ const path = require('path');
 const crypto = require('crypto');
 const zlib = require('zlib');
 
-const VERSION = '3.0.0';
+const VERSION = '3.1.0';
 const NL = String.fromCharCode(10);
 const SQ = String.fromCharCode(39);
 const B58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
@@ -151,8 +174,8 @@ const EXECUTION_MODE = 'paper';
 // --- Capitale e rischio ---
 const START_EQUITY = envNum('START_EQUITY', 40);
 const MAX_POSITIONS = Math.max(1, Math.floor(envNum('MAX_POSITIONS', 2)));
-const SIZE_PCT = envNum('SIZE_PCT', 0.15);
-const MIN_TRADE_USD = envNum('MIN_TRADE_USD', 1.5);
+const SIZE_PCT = envNum('SIZE_PCT', 0.18);
+const MIN_TRADE_USD = envNum('MIN_TRADE_USD', 2.5);
 const MAX_SIZE_LIQ_FRAC = envNum('MAX_SIZE_LIQ_FRAC', 0.01);
 const DAILY_DD_PCT = envNum('DAILY_DD_PCT', 20);
 const HARD_FLOOR_PCT = envNum('HARD_FLOOR_PCT', 55);
@@ -160,9 +183,9 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const CONSEC_LOSS_HALVE = 2;
 
 // --- Scanner: HARD GATES (sicurezza, inderogabili) ---
-const MIN_LIQ_USD = envNum('MIN_LIQ_USD', 12000);
+const MIN_LIQ_USD = envNum('MIN_LIQ_USD', 15000);
 const MIN_POOL_AGE_MIN = envNum('MIN_POOL_AGE_MIN', 3);
-const MAX_POOL_AGE_MIN = envNum('MAX_POOL_AGE_MIN', 360);
+const MAX_POOL_AGE_MIN = envNum('MAX_POOL_AGE_MIN', 180);
 const MIN_VOL5M_USD = envNum('MIN_VOL5M_USD', 1500);
 const MIN_TURNOVER_5M = envNum('MIN_TURNOVER_5M', 0.04);
 const MIN_TX_5M = envNum('MIN_TX_5M', 8);
@@ -173,17 +196,26 @@ const HONEY_MAX_SELL_PCT = envNum('HONEY_MAX_SELL_PCT', 2);
 const MIN_UNIQUE_BUYERS_RATIO = envNum('MIN_UNIQUE_BUYERS_RATIO', 0.25);
 const MIN_BUYERS_5M = envNum('MIN_BUYERS_5M', 5);
 const MAX_FDV_LIQ_HARD = envNum('MAX_FDV_LIQ_HARD', 60);
-const MAX_H1_CHANGE_PCT = envNum('MAX_H1_CHANGE_PCT', 500);
+const MAX_H1_CHANGE_PCT = envNum('MAX_H1_CHANGE_PCT', 160);
 const MIN_BUY_RATIO_HARD = envNum('MIN_BUY_RATIO_HARD', 52);
 const MIN_VOL_ACCEL_HARD = envNum('MIN_VOL_ACCEL_HARD', 0.8);
 const MIN_M5_CHANGE_PCT = envNum('MIN_M5_CHANGE_PCT', 0.5);
-const MAX_M5_CHANGE_PCT = envNum('MAX_M5_CHANGE_PCT', 120);
+const MAX_M5_CHANGE_PCT = envNum('MAX_M5_CHANGE_PCT', 35);
 
 // --- Scanner: punteggio di ingresso e discovery ---
-const MIN_ENTRY_SCORE = envNum('MIN_ENTRY_SCORE', 52);
+const MIN_ENTRY_SCORE = envNum('MIN_ENTRY_SCORE', 55);
+// Buy ratio: il punteggio premia la fascia sana (0 punti a LO, punti pieni a HI); sopra OVERBUY_START scatta una
+// penalita separata (da 0 fino a -BUY_OVERBUY_MAX_PEN, raggiunta a START + SPAN): un buy ratio estremo e spesso
+// wash o bundle che precede un dump.
+const BUY_HEALTHY_LO_PCT = envNum('BUY_HEALTHY_LO_PCT', 58);
+const BUY_HEALTHY_HI_PCT = envNum('BUY_HEALTHY_HI_PCT', 78);
+const BUY_OVERBUY_START_PCT = envNum('BUY_OVERBUY_START_PCT', 85);
+const BUY_OVERBUY_SPAN_PCT = 10;
+const BUY_OVERBUY_MAX_PEN = 10;
 const ENABLE_GT_MAKERS = envBool('ENABLE_GT_MAKERS', true);
 const MAX_MINTS_PER_SCAN = 60;
 const MAX_RUGCHECKS_PER_SCAN = 4;
+const GT_STATS_MAX_PER_SCAN = 2;
 const RESCAN_AFTER_MS = 60 * 1000;
 const DISCOVERY_POOL_TTL_MS = 20 * 60 * 1000;
 const DISCOVERY_POOL_MAX = 400;
@@ -202,21 +234,29 @@ const RUG_CACHE_BLOCK_MS = 10 * 60 * 1000;
 const RUG_CACHE_ERROR_MS = 45 * 1000;
 const RUG_CACHE_PENDING_MS = 60 * 1000;
 
-// --- Uscite asimmetriche (parametri strategia invariati rispetto alla v2) ---
-const STOP_LOSS_MULT = envNum('STOP_LOSS_MULT', 0.75);
-const TP1_MULT = envNum('TP1_MULT', 2.0);
-const TP1_PCT = envNum('TP1_PCT', 50);
-const TP2_MULT = envNum('TP2_MULT', 4.0);
-const TP2_PCT = envNum('TP2_PCT', 35);
+// --- Uscite asimmetriche v3.1.0: free-roll + runner ---
+// TP1 vende il 60% a 1.75x: 0.60 x 1.75 = 1.05 volte l esborso (lordo di fee e slippage di uscita), quindi il 40%
+// residuo corre a rischio quasi zero. TP2 vende il 25% a 3.5x; il 15% resta moonbag fino a TP3 (nessuna vendita).
+const STOP_LOSS_MULT = envNum('STOP_LOSS_MULT', 0.80);
+const TP1_MULT = envNum('TP1_MULT', 1.75);
+const TP1_PCT = envNum('TP1_PCT', 60);
+const TP2_MULT = envNum('TP2_MULT', 3.5);
+const TP2_PCT = envNum('TP2_PCT', 25);
 const TP3_MULT = envNum('TP3_MULT', 8.0);
-const TRAIL1_FRAC = 0.75;
-const TRAIL1_FLOOR = 1.45;
+const TRAIL1_FRAC = 0.72;
+const TRAIL1_FLOOR = 1.05;
 const TRAIL2_FRAC = 0.65;
-const TRAIL2_FLOOR = 2.50;
+const TRAIL2_FLOOR = 2.20;
 const TRAIL3_FRAC = 0.55;
 const TRAIL3_FLOOR = 4.50;
-const TIME_STOP_MIN = envNum('TIME_STOP_MIN', 20);
-const TIME_STOP_MULT = envNum('TIME_STOP_MULT', 1.20);
+// Time stop intelligente: scatta solo dopo TIME_STOP_MIN minuti, sotto TIME_STOP_MULT, senza TP1, MA viene bloccato
+// se il prezzo e in pareggio o sopra (mult >= TIME_STOP_HOLD_MULT) oppure se il picco e stato aggiornato di recente
+// (meno di TIME_STOP_PEAK_FRESH_MS fa: il token sta ancora facendo massimi relativi). Con HOLD a 1.0 la soglia
+// efficace e quindi 1.0x; TIME_STOP_MULT resta il tetto massimo se si alza TIME_STOP_HOLD_MULT.
+const TIME_STOP_MIN = envNum('TIME_STOP_MIN', 60);
+const TIME_STOP_MULT = envNum('TIME_STOP_MULT', 1.03);
+const TIME_STOP_HOLD_MULT = envNum('TIME_STOP_HOLD_MULT', 1.0);
+const TIME_STOP_PEAK_FRESH_MS = Math.max(0, envNum('TIME_STOP_PEAK_FRESH_MIN', 10)) * 60 * 1000;
 
 // --- Rug protection in posizione ---
 const LIQ_CRASH_ABS_USD = 2500;
@@ -279,7 +319,7 @@ const HIST_MIN_GAP_MS = 60 * 1000;
 const CLOSED_MAX = 300;
 const REJECTS_MAX = 40;
 const COOLDOWN_LOSS_MS = 3 * 60 * 60 * 1000;
-const COOLDOWN_WIN_MS = 45 * 60 * 1000;
+const COOLDOWN_WIN_MS = 2 * 60 * 60 * 1000;
 
 const INSTANCE_ID = crypto.randomBytes(3).toString('hex').toUpperCase();
 const START_TIME = Date.now();
@@ -795,7 +835,7 @@ const ENDPOINT_GAP_MS = {
   'ds-boosts': 1200,
   'ds-tokens': 350,
   'rugcheck': 700,
-  'gecko': 2200
+  'gecko': 4000
 };
 
 function netState(key) {
@@ -875,7 +915,9 @@ async function waitSlot(key, st) {
   if (gap <= 0) return;
   const now = Date.now();
   const slot = Math.max(now, st.nextSlot || 0);
-  if (slot - now > MAX_QUEUE_WAIT_MS) {
+  // la coda massima scala con la cadenza: con gap lunghi (gecko 4s) devono poter attendere almeno 2 chiamate
+  const maxWait = Math.max(MAX_QUEUE_WAIT_MS, gap * 2);
+  if (slot - now > maxWait) {
     throw makeNetError('coda ' + key + ' piena', { code: 'COOLDOWN', endpoint: key });
   }
   st.nextSlot = slot + gap;
@@ -998,6 +1040,7 @@ async function jupiterPrices(mints) {
 // Prezzo SOL/USD: serve a convertire le fee di rete (SOL) in USD. Ultimo valore noto, poi fallback.
 let solPriceUsd = 0;
 let solPriceAt = 0;
+
 function setSolPrice(p) {
   const v = num(p);
   if (v > 5 && v < 5000) {
@@ -1438,7 +1481,7 @@ function isMintBanned(mint, now) {
   return !!state.mintCooldowns && num(state.mintCooldowns[mint]) > now;
 }
 
-// Ban dopo la chiusura completa: 3h per STOP LOSS / RUG, 45m per TP, TRAILING e TIME STOP
+// Ban dopo la chiusura completa: 3h per STOP LOSS / RUG, 2h per TP, TRAILING e TIME STOP (anti-reentry)
 function setMintCooldown(mint, reason) {
   const r = String(reason);
   const ms = (r.indexOf('STOP LOSS') === 0 || r.indexOf('RUG') === 0) ? COOLDOWN_LOSS_MS : COOLDOWN_WIN_MS;
@@ -1494,8 +1537,8 @@ const DISCOVERY_SOURCES = [
   { key: 'ds-profiles', url: 'https://api.dexscreener.com/token-profiles/latest/v1', every: 25000, kind: 'ds' },
   { key: 'ds-boosts', url: 'https://api.dexscreener.com/token-boosts/latest/v1', every: 30000, kind: 'ds' },
   { key: 'ds-boosts-top', url: 'https://api.dexscreener.com/token-boosts/top/v1', every: 120000, kind: 'ds' },
-  { key: 'gt-new', url: 'https://api.geckoterminal.com/api/v2/networks/solana/new_pools?page=1', every: 45000, kind: 'gt' },
-  { key: 'gt-trending', url: 'https://api.geckoterminal.com/api/v2/networks/solana/trending_pools?page=1', every: 60000, kind: 'gt' }
+  { key: 'gt-new', url: 'https://api.geckoterminal.com/api/v2/networks/solana/new_pools?page=1', every: 90000, kind: 'gt' },
+  { key: 'gt-trending', url: 'https://api.geckoterminal.com/api/v2/networks/solana/trending_pools?page=1', every: 120000, kind: 'gt' }
 ];
 
 // Lista DexScreener (profiles/boosts): elementi {chainId, tokenAddress}
@@ -1677,15 +1720,17 @@ function ageShape(a) {
   return 1 - 0.8 * ramp(a, 120, MAX_POOL_AGE_MIN);
 }
 
-// Punteggio 0-100 (pesi: accelerazione 22, buy 20, momentum 14, profondita 12, turnover 10, FDV 8,
-// flusso tx 8, eta 6) meno penalita (overheating 1h, wash, wallet unici bassi).
+// Punteggio 0-100. Pesi positivi (somma 100): accelerazione volume 25, buy pressure 20, profondita di
+// liquidita 15, momentum 5m 10, turnover 8, FDV/liq 8, flusso tx 8, eta 6.
+// Penalita: overheating 1h, wash, wallet unici bassi e OVERBUY (buy ratio > 85%, spesso wash o bundle
+// prima di un dump: da 0 a -10). Il buy ratio e premiato nella fascia sana 58%-78%.
 function scorePair(m, hint) {
   const parts = {};
-  parts.acc = 22 * (m.accel === null ? 0.35 : ramp(m.accel, 1.0, 3.0));
-  parts.buy = 20 * ramp(m.buyRatio, MIN_BUY_RATIO_HARD, 75);
-  parts.mom = 14 * momShape(m.ch5);
-  parts.liq = 12 * ramp(Math.log(Math.max(m.liqUsd, 1) / MIN_LIQ_USD) / Math.log(8), 0, 1);
-  parts.turn = 10 * turnShape(m.turnover);
+  parts.acc = 25 * (m.accel === null ? 0.35 : ramp(m.accel, 1.0, 3.0));
+  parts.buy = 20 * ramp(m.buyRatio, BUY_HEALTHY_LO_PCT, BUY_HEALTHY_HI_PCT);
+  parts.mom = 10 * momShape(m.ch5);
+  parts.liq = 15 * ramp(Math.log(Math.max(m.liqUsd, 1) / MIN_LIQ_USD) / Math.log(8), 0, 1);
+  parts.turn = 8 * turnShape(m.turnover);
   parts.fdv = 8 * (1 - ramp(m.fdvLiq, 8, 40));
   parts.flow = 8 * ramp(Math.log(Math.max(m.totalTx, 1) / MIN_TX_5M) / Math.log(60 / MIN_TX_5M), 0, 1);
   parts.age = 6 * ageShape(m.ageMin);
@@ -1696,6 +1741,8 @@ function scorePair(m, hint) {
     const uniq = hint.buyers / Math.max(1, m.buys);
     if (uniq < 0.5) parts.makers = -Math.min(10, (0.5 - uniq) * 40);
   }
+  // overbuy: penalita separata sopra BUY_OVERBUY_START_PCT, piena a START + SPAN (default 85% -> 95%)
+  parts.overbuy = -BUY_OVERBUY_MAX_PEN * ramp(m.buyRatio, BUY_OVERBUY_START_PCT, BUY_OVERBUY_START_PCT + BUY_OVERBUY_SPAN_PCT);
   let total = 0;
   const keys = Object.keys(parts);
   for (let i = 0; i < keys.length; i++) total += parts[keys[i]];
@@ -1703,7 +1750,7 @@ function scorePair(m, hint) {
   const text = 'acc ' + parts.acc.toFixed(0) + ' buy ' + parts.buy.toFixed(0) + ' mom ' + parts.mom.toFixed(0) +
     ' liq ' + parts.liq.toFixed(0) + ' turn ' + parts.turn.toFixed(0) + ' fdv ' + parts.fdv.toFixed(0) +
     ' flow ' + parts.flow.toFixed(0) + ' eta ' + parts.age.toFixed(0) +
-    ' pen ' + (parts.heat + parts.wash + parts.makers).toFixed(0);
+    ' pen ' + (parts.heat + parts.wash + parts.makers + parts.overbuy).toFixed(0);
   return { score: total, parts: parts, text: text };
 }
 
@@ -1933,11 +1980,12 @@ async function runScannerAgent() {
       }
     }
 
-    // Arricchimento wallet unici (GeckoTerminal) per i migliori candidati che non hanno il dato
+    // Arricchimento wallet unici (GeckoTerminal) solo per i top GT_STATS_MAX_PER_SCAN candidati che non hanno il dato
+    // (passed contiene solo candidati gia sopra tutti gli hard gate e il punteggio minimo: meno richieste, meno 429)
     let candidates = passed;
     if (ENABLE_GT_MAKERS && passed.length > 0) {
       passed.sort(function (a, b) { return b.score - a.score; });
-      const need = passed.filter(function (c) { return !c.makers && c.pairAddress; }).slice(0, 5);
+      const need = passed.filter(function (c) { return !c.makers && c.pairAddress; }).slice(0, GT_STATS_MAX_PER_SCAN);
       if (need.length > 0) {
         try {
           const stats = await gtPoolStats(need.map(function (c) { return c.pairAddress; }));
@@ -1950,7 +1998,7 @@ async function runScannerAgent() {
               if (!ev2.ok) {
                 recordEvaluation(c.mint, ev2, scan, true);
                 continue;
-              }
+}
               candidates.push(ev2.cand);
             } else {
               candidates.push(c);
@@ -1991,6 +2039,7 @@ async function runScannerAgent() {
     return scan;
   }
 }
+
 // ============================================================================
 // AGENTE 2: RUG CHECK INTELLIGENTE (fatali vs warning, PENDING, fail-closed sugli errori API)
 // ============================================================================
@@ -2255,6 +2304,8 @@ async function runRugCheckAgent(candidate) {
 // size = equity x SIZE_PCT x (dimezzamento dopo 2 perdite di fila) x fattore punteggio (0.70-1.00)
 //        x fattore rug (1 / 0.75 / 0.5), con tetto all 1% della liquidita e alla cassa disponibile
 //        meno la riserva per le fee di rete nel caso peggiore (tutti i retry).
+// FLOOR DI EFFICIENZA (v3.1.0): se la size calcolata e sotto MIN_TRADE_USD sale a MIN_TRADE_USD (le fee fisse
+// di rete pesano meno in percentuale), ma solo se i tetti di liquidita e cassa lo consentono.
 function runSizerAgent(cand, rug) {
   const eq = calcTotalEquity();
   let pct = SIZE_PCT;
@@ -2262,6 +2313,11 @@ function runSizerAgent(cand, rug) {
   const scoreFactor = 0.7 + 0.3 * ramp(cand.score, MIN_ENTRY_SCORE, 85);
   const rugFactor = rug && rug.sizeFactor ? rug.sizeFactor : 1;
   let target = eq * pct * scoreFactor * rugFactor;
+  let floored = false;
+  if (target < MIN_TRADE_USD) {
+    target = MIN_TRADE_USD;
+    floored = true;
+  }
   const liqCap = cand.liqUsd * MAX_SIZE_LIQ_FRAC;
   if (target > liqCap) target = liqCap;
   const feeReserveUsd = worstCaseSol(false) * getSolUsd();
@@ -2272,7 +2328,7 @@ function runSizerAgent(cand, rug) {
     state.agents.sizer = 'Cassa insufficiente (< ' + usd(MIN_TRADE_USD) + ')';
     return 0;
   }
-  state.agents.sizer = 'Size ' + usd(target) + ' (' + Math.round(pct * 100) + '% eq x score ' + scoreFactor.toFixed(2) + ' x rug ' + rugFactor.toFixed(2) + ')';
+  state.agents.sizer = 'Size ' + usd(target) + ' (' + Math.round(pct * 100) + '% eq x score ' + scoreFactor.toFixed(2) + ' x rug ' + rugFactor.toFixed(2) + (floored ? ', floor ' + usd(MIN_TRADE_USD) : '') + ')';
   return round(target, 2);
 }
 
@@ -2285,7 +2341,7 @@ function runSizerAgent(cand, rug) {
 //   Contabilita: applyBuyFill / applySellFill sono gli UNICI punti che modificano cassa, token, fee e gas.
 // Per passare al live basta implementare LiveSolanaExecutionAdapter con lo stesso contratto: il resto
 // del bot non cambia.
-const ENTRY_MAX_DRIFT_UP_PCT = envNum('ENTRY_MAX_DRIFT_UP_PCT', 8);
+const ENTRY_MAX_DRIFT_UP_PCT = envNum('ENTRY_MAX_DRIFT_UP_PCT', 12);
 const ENTRY_MAX_DRIFT_DOWN_PCT = envNum('ENTRY_MAX_DRIFT_DOWN_PCT', 15);
 
 // Costo di rete di UN tentativo in SOL: fee base + priority fee + Jito tip. Gli sblocchi urgenti
@@ -2898,6 +2954,7 @@ function applySellFill(pos, fill, reason, o) {
     if (st.consecutiveLosses > num(st.maxConsecutiveLosses)) st.maxConsecutiveLosses = st.consecutiveLosses;
   }
 
+  const heldMin = round((Date.now() - pos.openedAt) / 60000, 1);
   const record = {
     at: Date.now(),
     ticker: pos.ticker,
@@ -2907,7 +2964,7 @@ function applySellFill(pos, fill, reason, o) {
     fees: round(pos.feesUsd, 3),
     reason: reason,
     peakMult: round(pos.peakMult, 2),
-    heldMin: round((Date.now() - pos.openedAt) / 60000, 1),
+    heldMin: heldMin,
     score: pos.entryScore
   };
   if (!st.bestTrade || record.net > st.bestTrade.net) st.bestTrade = { ticker: record.ticker, net: record.net };
@@ -2918,12 +2975,14 @@ function applySellFill(pos, fill, reason, o) {
   posRt.delete(pos.id);
   setMintCooldown(pos.mint, reason);
 
-  addLog('EXIT ' + pos.ticker + ' (' + reason + ') Netto: ' + susd(tradeNet) + ' (' + tradePct.toFixed(1) + '%), fee ' + usd(pos.feesUsd, 3));
+  addLog('EXIT ' + pos.ticker + ' (' + reason + ') Netto: ' + susd(tradeNet) + ' (' + tradePct.toFixed(1) + '%), fee ' + usd(pos.feesUsd, 3) +
+    ', picco ' + num(pos.peakMult).toFixed(2) + 'x, durata ' + heldMin.toFixed(1) + ' min, score ingresso ' + num(pos.entryScore).toFixed(0));
   state.agents.executor = 'CHIUSO ' + pos.ticker + ': ' + reason;
   sendTelegramMessage('EXIT ' + pos.ticker + ' (' + reason + ')' + NL +
     'Netto: ' + susd(tradeNet) + ' (' + tradePct.toFixed(1) + '%)' + NL +
     'Fee totali: ' + usd(pos.feesUsd, 3) + ' | Slippage: ' + usd(pos.slippageUsd, 3) + NL +
-    'Picco: ' + pos.peakMult.toFixed(2) + 'x | Equity: ' + usd(calcTotalEquity()));
+    'Picco: ' + num(pos.peakMult).toFixed(2) + 'x | Durata: ' + heldMin.toFixed(1) + ' min | Score ingresso: ' + num(pos.entryScore).toFixed(0) + NL +
+    'Equity: ' + usd(calcTotalEquity()));
   recordEquityPoint(true);
   gasCheckLow();
   saveState();
@@ -2965,7 +3024,9 @@ function newRuntime(pos) {
     kPrev: k,
     drainHits: 0,
     drainRatio: 1,
-    alertUntil: 0
+    alertUntil: 0,
+    // v3.1.0: istante dell ultimo aggiornamento di peakMult (parte dall apertura): serve al time stop intelligente
+    lastPeakAt: num(pos.openedAt) || Date.now()
   };
 }
 
@@ -2985,9 +3046,11 @@ function ingestTick(pos, d, now, sources) {
   rt.fresh = false;
   rt.tickDropPct = 0;
   rt.flashDropPct = 0;
+  const peakBefore = num(pos.peakMult);
   if (!d) {
     if (!rt.missSince) rt.missSince = now;
     revalue(pos);
+    if (num(pos.peakMult) > peakBefore) rt.lastPeakAt = now;
     return;
   }
   rt.missSince = 0;
@@ -3051,6 +3114,8 @@ function ingestTick(pos, d, now, sources) {
     rt.alertUntil = now + ALERT_MODE_MS;
   }
   revalue(pos);
+  // v3.1.0: se il picco e stato aggiornato in questo tick, si ricorda quando
+  if (num(pos.peakMult) > peakBefore) rt.lastPeakAt = now;
 }
 
 // Ritorna null oppure { code, reason } se la posizione va chiusa subito (uscita urgente)
@@ -3094,9 +3159,11 @@ function trailTier(pos) {
 
 // Regole di uscita asimmetriche valutate con il prezzo piu recente. Ritorna un array di intenti.
 // priceFresh = true solo se questo tick ha portato un prezzo accettato per la posizione.
+// rtOpt (opzionale) = runtime della posizione: fornisce lastPeakAt al time stop intelligente (se assente si
+// usa posRt e, in mancanza, l apertura della posizione).
 // GAP: se il prezzo salta oltre TP1 e TP2 nello stesso tick, gli intenti TP1 e TP2 escono in sequenza
 // (e l eventuale flag moonbag), calcolati con lo stesso prezzo; il trailing del tick dopo usa lo scaglione nuovo.
-function evaluateExits(pos, priceFresh, now, emergency) {
+function evaluateExits(pos, priceFresh, now, emergency, rtOpt) {
   const intents = [];
   if (emergency) {
     intents.push({ pct: 100, reason: emergency.reason, urgent: true, extraSlipPct: RUG_EXTRA_SLIPPAGE_PCT, flag: null, kind: 'RUG' });
@@ -3110,7 +3177,7 @@ function evaluateExits(pos, priceFresh, now, emergency) {
     intents.push({ pct: 100, reason: 'STOP LOSS -' + Math.round((1 - STOP_LOSS_MULT) * 100) + '%', urgent: true, extraSlipPct: 0, flag: null, kind: 'SL' });
     return intents;
   }
-  // 2) Trailing a scaglioni dopo TP1 (T1 75%/1.45x, T2 65%/2.50x, T3 55%/4.50x)
+  // 2) Trailing a scaglioni dopo TP1 (T1 72%/1.05x, T2 65%/2.20x, T3 55%/4.50x)
   if (pos.tp1) {
     const t = trailTier(pos);
     const trailStop = Math.max(t.floor, pos.peakMult * t.frac);
@@ -3138,9 +3205,17 @@ function evaluateExits(pos, priceFresh, now, emergency) {
   if (!pos.tp3 && tp2Done && pos.mult >= TP3_MULT) {
     intents.push({ pct: 0, reason: 'MOONBAG', urgent: false, extraSlipPct: 0, flag: 'tp3', kind: 'FLAG' });
   }
-  // 4) Time stop: dopo TIME_STOP_MIN minuti sotto TIME_STOP_MULT senza TP1 libera lo slot
+  // 4) Time stop intelligente: dopo TIME_STOP_MIN minuti sotto TIME_STOP_MULT senza TP1 libera lo slot, MA solo se
+  // il prezzo non e in pareggio o sopra (mult < TIME_STOP_HOLD_MULT) e il picco non e stato aggiornato di recente
+  // (rt.lastPeakAt): un token che fa ancora massimi relativi non viene liquidato nella fase di accumulo.
   if (intents.length === 0 && ageMin >= TIME_STOP_MIN && pos.mult < TIME_STOP_MULT && !pos.tp1) {
-    intents.push({ pct: 100, reason: 'TIME STOP ' + TIME_STOP_MIN + 'm', urgent: false, extraSlipPct: 0, flag: null, kind: 'TIME' });
+    const rtTs = rtOpt || posRt.get(pos.id) || null;
+    const lastPeakAt = rtTs && num(rtTs.lastPeakAt) > 0 ? num(rtTs.lastPeakAt) : num(pos.openedAt);
+    const holdByMult = pos.mult >= TIME_STOP_HOLD_MULT;
+    const holdByPeak = now - lastPeakAt < TIME_STOP_PEAK_FRESH_MS;
+    if (!holdByMult && !holdByPeak) {
+      intents.push({ pct: 100, reason: 'TIME STOP ' + TIME_STOP_MIN + 'm', urgent: false, extraSlipPct: 0, flag: null, kind: 'TIME' });
+    }
   }
   return intents;
 }
@@ -3151,10 +3226,10 @@ function applyFlag(pos, flag) {
     pos.tp2 = true;
     pos.tp1 = true;
     addLog('MOONBAG ' + pos.ticker + ' oltre ' + TP3_MULT.toFixed(1) + 'x: residuo ' + num(pos.remainingPct).toFixed(1) +
-      '% libero, trailing 55% del picco (floor ' + TRAIL3_FLOOR.toFixed(2) + 'x)');
+      '% libero, trailing ' + Math.round(TRAIL3_FRAC * 100) + '% del picco (floor ' + TRAIL3_FLOOR.toFixed(2) + 'x)');
     sendTelegramMessage('MOONBAG ' + pos.ticker + NL +
       'Oltre ' + TP3_MULT.toFixed(1) + 'x | Mult: ' + pos.mult.toFixed(2) + 'x' + NL +
-      'Residuo ' + num(pos.remainingPct).toFixed(1) + '% con trailing 55% del picco (floor ' + TRAIL3_FLOOR.toFixed(2) + 'x)');
+      'Residuo ' + num(pos.remainingPct).toFixed(1) + '% con trailing ' + Math.round(TRAIL3_FRAC * 100) + '% del picco (floor ' + TRAIL3_FLOOR.toFixed(2) + 'x)');
     saveState();
   } else {
     pos[flag] = true;
@@ -3253,7 +3328,7 @@ async function monitorPositions(sid) {
     ingestTick(pos, data.get(pos.mint), now, sources);
     const rt = getRt(pos);
     const emergency = detectEmergency(pos, rt, now, globalOutage);
-    const intents = evaluateExits(pos, rt.fresh, now, emergency);
+    const intents = evaluateExits(pos, rt.fresh, now, emergency, rt);
     if (intents.length > 0) plans.push({ pos: pos, intents: intents });
   }
 
@@ -3852,4 +3927,3 @@ if (require.main === module) {
     entriesInFlight: function () { return entriesInFlight; }
   };
 }
-
