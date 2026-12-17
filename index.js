@@ -1,13 +1,32 @@
 'use strict';
 
 // ============================================================================
-// GEMINI BOT v3.1 PURE ASYMMETRIC & EARLY MOMENTUM - Paper trading ad alta asimmetria su Solana (architettura Execution Adapter)
+// GEMINI BOT v3.2 AUDIT & HARDENING - Paper trading ad alta asimmetria su Solana (architettura Execution Adapter)
 // Node.js >= 18, zero dipendenze esterne (solo moduli nativi: http, fs, path, crypto, zlib)
 //
 // MODALITA: 100% PAPER TRADING. Nessuna chiave privata, nessuna transazione reale.
 // Tutta la parte decisionale (Scanner, Risk/Rug, Sizer, Exit Engine) parla con un solo
 // ExecutionAdapter: oggi PaperExecutionAdapter, domani LiveSolanaExecutionAdapter (interfaccia gia
 // definita ma volutamente disattivata: un EXECUTION_MODE diverso da paper viene RIFIUTATO).
+//
+// NOVITA v3.2.0 AUDIT E HARDENING (retrocompatibile: /api/state, /api/reset e index.html originali continuano a funzionare;
+// i campi nuovi sono solo AGGIUNTE). Dettagli, cause e test: CHANGELOG.md, docs/TECNICO.md, docs/REPORT_FINALE.md.
+//  P0  1. Liquidita ZERO = dato reale: mai piu sostituita con la liquidita d ingresso (nemmeno dopo un riavvio); null/negativa = non valida.
+//      2. Blackout GLOBALE dei provider distinto dall assenza di quotazione di un token: ingressi bloccati, allarme, prezzo marcato non
+//         aggiornato, NO-BID non vende a prezzi inesistenti.
+//      3. Ingresso solo con prezzo FRESCO e VERIFICATO (Jupiter e/o pool DexScreener esatta, coerenza, deriva, slippage atteso).
+//      4. Vendita impossibile: NO_LIQUIDITY / NO_ROUTE / INSUFFICIENT_LIQUIDITY / RETRYABLE_FAILURE; posizione NON LIQUIDABILE valutata a 0,
+//         write-off contabile senza fill; perdite da write-off distinte da quelle di mercato.
+//      5. RugCheck fail-closed: tabella alias, rischio danger sconosciuto = BLOCK, schema validato, ERROR/PENDING mai PASS.
+//      6. Sicurezza LP della POOL specifica (report completo), il nome del DEX non certifica piu nulla.
+//      7. Protezioni persistenti (hist, kHist, kPrev, drainHits, missSince, lastPeakAt, spike) dopo un riavvio.
+//  P1  Paper execution con modello AMM a prodotto costante (profondita ridotta per CLMM), latenza, quote con scadenza, MEV prudenziale, fee sui
+//      tentativi falliti; sizer a budget di rischio; baseline giornaliera tracciata (/riprendi non la azzera); kill switch; break-even NETTO
+//      nel trailing; invarianti contabili; scritture atomiche con fsync; lock di istanza anti-doppio-processo; guardie di sessione.
+//  P2  Funnel con contatori disgiunti, per sorgente e per tipo di token senza coppia; PENDING con retry progressivo; rate limit con
+//      telemetria per causa e concorrenza per host; scoring con spiegazione e affidabilita; dashboard e backtester (backtest/).
+//  Sicurezza API: fail-closed senza DASHBOARD_TOKEN, solo header Authorization, CORS ristretto, rate limit, allowlist utenti Telegram,
+//  conferma a due passi per /reset, audit log append-only.
 //
 // NOVITA v3.1.1 HARDENING (architettura, /api/state, /api/reset, /health, comandi Telegram e index.html invariati)
 // Diagnosi dopo 2h47m di paper trading della v3.1.0 (1110 valutazioni, 2 ingressi, 2 perdite: MINT stop loss, GULFCAM rug):
@@ -141,7 +160,32 @@ const path = require('path');
 const crypto = require('crypto');
 const zlib = require('zlib');
 
-const VERSION = '3.1.1';
+// ---- v3.2.0: orologio iniettabile (test e replay) e helper numerici che distinguono ZERO da DATO MANCANTE ----
+let clockFn = Date.now;
+function nowMs() {
+  return clockFn();
+}
+function setClock(fn) {
+  clockFn = typeof fn === 'function' ? fn : Date.now;
+}
+// numOrNull: numero finito oppure null. Mai 0 per un dato mancante o non valido (null, undefined, '', booleani, oggetti, NaN).
+function numOrNull(x) {
+  if (x === null || x === undefined || typeof x === 'boolean' || typeof x === 'object') return null;
+  if (typeof x === 'string' && x.trim() === '') return null;
+  const n = Number(x);
+  return Number.isFinite(n) ? n : null;
+}
+function nonNegOrNull(x) {
+  const n = numOrNull(x);
+  return n !== null && n >= 0 ? n : null;
+}
+function posOrNull(x) {
+  const n = numOrNull(x);
+  return n !== null && n > 0 ? n : null;
+}
+
+const VERSION = '3.2.0';
+const SCHEMA_VERSION = 4;
 const NL = String.fromCharCode(10);
 const SQ = String.fromCharCode(39);
 const B58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
@@ -210,6 +254,9 @@ const HTML_FILE = path.join(__dirname, 'index.html');
 // Il bot resta al 100% in paper trading: qualunque modalita diversa da paper viene rifiutata.
 const EXECUTION_MODE_REQUESTED = (envStr('EXECUTION_MODE') || 'paper').toLowerCase();
 const EXECUTION_MODE = 'paper';
+const KILL_SWITCH_ENV = envBool('KILL_SWITCH', false);
+const TG_ALLOWED_USER_IDS = envStr('TG_ALLOWED_USER_IDS').split(',').map(function (x) { return x.trim(); }).filter(function (x) { return x.length > 0; });
+const TG_CONFIRM_TTL_MS = 60000;
 
 // --- Capitale e rischio ---
 const START_EQUITY = envNum('START_EQUITY', 40);
@@ -271,10 +318,27 @@ const RUG_LP_GRACE_MIN = envNum('RUG_LP_GRACE_MIN', 15);
 const RUG_LP_TRUSTED_DEX = envList('RUG_LP_TRUSTED_DEX', 'pumpswap');
 // 0 (default): se RugCheck riporta LP non bloccata il dato vince sulla whitelist. 1: vecchio comportamento, solo mint pump.fun.
 const RUG_TRUST_OVERRIDES_LP = envBool('RUG_TRUST_OVERRIDES_LP', false);
-const RUG_CACHE_OK_MS = 10 * 60 * 1000;
+// v3.2.0: un PASS non resta valido a lungo (le proprieta del token e della pool possono cambiare)
+const RUG_CACHE_OK_MS = Math.max(30, envNum('RUG_CACHE_OK_S', 180)) * 1000;
 const RUG_CACHE_BLOCK_MS = 10 * 60 * 1000;
 const RUG_CACHE_ERROR_MS = 45 * 1000;
 const RUG_CACHE_PENDING_MS = 60 * 1000;
+// v3.2.0: politica fail-closed e verifiche aggiuntive
+//  - rischio 'danger' NON riconosciuto: 'block' (default, fatale) oppure 'pending'
+//  - report completo RugCheck: verifica la POOL specifica (LP bloccata/bruciata, scadenza dei lock, coerenza pool/token)
+//  - controllo on-chain indipendente di mint/freeze authority ed estensioni Token-2022 (solo se SOLANA_RPC_URL e impostato)
+//  - Token-2022: 'verify' (default: serve il controllo on-chain, altrimenti PENDING), 'block' oppure 'allow'
+const RUG_UNKNOWN_DANGER_POLICY = envStr('RUG_UNKNOWN_DANGER_POLICY').toLowerCase() === 'pending' ? 'pending' : 'block';
+const RUG_FULL_REPORT = envBool('RUG_FULL_REPORT', true);
+const RUG_MIN_LOCK_REMAINING_H = Math.max(0, envNum('RUG_MIN_LOCK_REMAINING_H', 24));
+const RUG_MAX_NORMALISED = Math.max(0, envNum('RUG_MAX_NORMALISED', 0));
+const SOLANA_RPC_URL = envStr('SOLANA_RPC_URL');
+const RUG_REQUIRE_ONCHAIN = envBool('RUG_REQUIRE_ONCHAIN', false);
+const RUG_TOKEN2022_POLICY = ['block', 'allow'].indexOf(envStr('RUG_TOKEN2022_POLICY').toLowerCase()) >= 0 ? envStr('RUG_TOKEN2022_POLICY').toLowerCase() : 'verify';
+const RUG_PENDING_SCHEDULE_S = [30, 60, 120, 240, 480];
+const RUG_PENDING_MAX_MIN = Math.max(2, envNum('RUG_PENDING_MAX_MIN', 30));
+const RUG_PENDING_EXPIRED_BAN_MS = 30 * 60 * 1000;
+const TOKEN_2022_PROGRAM = 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb';
 
 // --- Uscite asimmetriche v3.1.0: free-roll + runner ---
 // TP1 vende il 60% a 1.75x: 0.60 x 1.75 = 1.05 volte l esborso (lordo di fee e slippage di uscita), quindi il 40%
@@ -298,6 +362,32 @@ const TRAIL3_FLOOR = 4.50;
 const TIME_STOP_MIN = envNum('TIME_STOP_MIN', 60);
 const TIME_STOP_MULT = envNum('TIME_STOP_MULT', 1.03);
 const TIME_STOP_HOLD_MULT = envNum('TIME_STOP_HOLD_MULT', 1.0);
+// v3.2.0: trailing coerente con il recupero NETTO e varianti di protezione anticipata (default: off = strategia invariata)
+const TRAIL_NET_BE_FLOOR = envBool('TRAIL_NET_BE_FLOOR', true);
+const EARLY_PROTECT_MODE = ['fixed', 'dynamic_be', 'vol_trail'].indexOf(envStr('EARLY_PROTECT_MODE').toLowerCase()) >= 0 ? envStr('EARLY_PROTECT_MODE').toLowerCase() : 'off';
+const EARLY_PROTECT_TRIGGER_PCT = Math.max(5, envNum('EARLY_PROTECT_TRIGGER_PCT', 25));
+const EARLY_PROTECT_MARGIN_PCT = Math.max(0, envNum('EARLY_PROTECT_MARGIN_PCT', 2));
+const EARLY_VOL_K = Math.max(0.5, envNum('EARLY_VOL_K', 2));
+// gestione del rischio: size = budget di rischio / perdita percentuale stimata (costi, impatto, slippage e stress inclusi)
+const RISK_PER_TRADE_PCT = clamp(envNum('RISK_PER_TRADE_PCT', 4), 0.1, 25);
+const MAX_OPEN_RISK_PCT = clamp(envNum('MAX_OPEN_RISK_PCT', 8), 0.5, 60);
+const MAX_EXPOSURE_PCT = clamp(envNum('MAX_EXPOSURE_PCT', 50), 5, 100);
+const STRESS_EXTRA_LOSS_PCT = Math.max(0, envNum('STRESS_EXTRA_LOSS_PCT', 8));
+const MAX_FEE_RATIO_PCT = Math.max(0.5, envNum('MAX_FEE_RATIO_PCT', 4));
+const MAX_FEE_DRAG_PCT = Math.max(0, envNum('MAX_FEE_DRAG_PCT', 12));
+const CONSEC_LOSS_PAUSE = Math.max(0, Math.floor(envNum('CONSEC_LOSS_PAUSE', 5)));
+const LOSS_STREAK_COOLDOWN_MS = Math.max(0, envNum('LOSS_STREAK_COOLDOWN_MIN', 30)) * 60000;
+// parametri di uscita modificabili a runtime SOLO per backtest e confronto tra varianti (default = costanti ambientali)
+const EX = {
+  stopLoss: STOP_LOSS_MULT, tp1Mult: TP1_MULT, tp1Pct: TP1_PCT, tp2Mult: TP2_MULT, tp2Pct: TP2_PCT, tp3Mult: TP3_MULT,
+  timeStopMin: TIME_STOP_MIN, timeStopMult: TIME_STOP_MULT, timeStopHoldMult: TIME_STOP_HOLD_MULT,
+  netBeFloor: TRAIL_NET_BE_FLOOR, earlyMode: EARLY_PROTECT_MODE, earlyTriggerPct: EARLY_PROTECT_TRIGGER_PCT,
+  earlyMarginPct: EARLY_PROTECT_MARGIN_PCT, earlyVolK: EARLY_VOL_K
+};
+function setExitConfig(partial) {
+  if (partial && typeof partial === 'object') Object.assign(EX, partial);
+  return Object.assign({}, EX);
+}
 const TIME_STOP_PEAK_FRESH_MS = Math.max(0, envNum('TIME_STOP_PEAK_FRESH_MIN', 10)) * 60 * 1000;
 
 // --- Rug protection in posizione ---
@@ -317,7 +407,6 @@ const ALERT_MODE_MS = 60 * 1000;
 // --- Esecuzione simulata ---
 const FEE_SWAP_PCT = envNum('FEE_SWAP_PCT', 0.25);
 const BASE_SLIPPAGE_PCT = envNum('BASE_SLIPPAGE_PCT', 0.8);
-const IMPACT_MULT = 2;
 const RUG_EXTRA_SLIPPAGE_PCT = envNum('RUG_EXTRA_SLIPPAGE_PCT', 45);
 const ENTRY_SLIPPAGE_BPS = envNum('ENTRY_SLIPPAGE_BPS', 400);
 const EXIT_SLIPPAGE_BPS = envNum('EXIT_SLIPPAGE_BPS', 1500);
@@ -363,8 +452,45 @@ const REJECTS_MAX = 40;
 const COOLDOWN_LOSS_MS = 3 * 60 * 60 * 1000;
 const COOLDOWN_WIN_MS = 2 * 60 * 60 * 1000;
 
+// v3.2.0: freschezza dei prezzi e persistenza del runtime di protezione
+const PRICE_STALE_MS = Math.max(5000, envNum('PRICE_STALE_MS', 60000));
+const RT_PERSIST_HIST = 20;
+// modello di esecuzione paper: latenza, MEV prudenziale, profondita dei pool non a prodotto costante
+const PAPER_LATENCY_MS = Math.max(0, envNum('PAPER_LATENCY_MS', 600));
+const PAPER_VOL_PCT_PER_SQRT_S = Math.max(0, envNum('PAPER_VOL_PCT_PER_SQRT_S', 0.3));
+const QUOTE_TTL_MS = Math.max(500, envNum('QUOTE_TTL_MS', 8000));
+const MEV_SANDWICH_PROB_PCT = clamp(envNum('MEV_SANDWICH_PROB_PCT', 3), 0, 100);
+const MEV_SANDWICH_TOLERANCE_FRAC = clamp(envNum('MEV_SANDWICH_TOLERANCE_FRAC', 0.5), 0, 1);
+const MEV_MAX_EXTRA_PCT = Math.max(0, envNum('MEV_MAX_EXTRA_PCT', 3));
+const CLMM_DEPTH_FACTOR = clamp(envNum('CLMM_DEPTH_FACTOR', 0.4), 0.05, 1);
+// liquidabilita
+const MIN_SELLABLE_LIQ_USD = Math.max(0, envNum('MIN_SELLABLE_LIQ_USD', 50));
+const MIN_SELL_RECOVERY = clamp(envNum('MIN_SELL_RECOVERY', 0.05), 0, 1);
+const SELL_MAX_PRICE_AGE_MS = Math.max(PRICE_STALE_MS, envNum('SELL_MAX_PRICE_AGE_MS', 120000));
+const UNSELLABLE_AFTER_FAILS = Math.max(1, Math.floor(envNum('UNSELLABLE_AFTER_FAILS', 3)));
+const UNSELLABLE_WRITEOFF_MIN = Math.max(0, envNum('UNSELLABLE_WRITEOFF_MIN', 60));
+// ingresso: prezzo fresco verificato
+const ENTRY_MAX_SIGNAL_AGE_MS = Math.max(5000, envNum('ENTRY_MAX_SIGNAL_AGE_MS', 120000));
+const ENTRY_MAX_SOURCE_DIVERGENCE_PCT = Math.max(0.5, envNum('ENTRY_MAX_SOURCE_DIVERGENCE_PCT', 8));
+const ENTRY_REQUIRE_TWO_SOURCES = envBool('ENTRY_REQUIRE_TWO_SOURCES', false);
+const MAX_ENTRY_SLIPPAGE_PCT = Math.max(0.5, envNum('MAX_ENTRY_SLIPPAGE_PCT', 6));
+// salute dei dati di mercato
+const MARKET_RECOVERY_MS = Math.max(0, envNum('MARKET_RECOVERY_MS', 60000));
+const OUTAGE_REALERT_MS = 15 * 60 * 1000;
+const MONITOR_MAX_DIVERGENCE_PCT = Math.max(1, envNum('MONITOR_MAX_DIVERGENCE_PCT', 15));
+// scoring: dato sconosciuto = credito parziale dichiarato (mai punti pieni), statistiche USD solo come penalita
+const ACCEL_UNKNOWN_CREDIT = clamp(envNum('ACCEL_UNKNOWN_CREDIT', 0.35), 0, 1);
+const USE_JUP_STATS = envBool('USE_JUP_STATS', true);
+const JUP_STATS_MAX_AGE_MS = 180000;
+const SCORE_VOLUME_FAMILY_CAP = Math.max(0, envNum('SCORE_VOLUME_FAMILY_CAP', 0));
+const REQUIRE_WALLET_DATA = envBool('REQUIRE_WALLET_DATA', false);
+const UNVERIFIED_WALLETS_SIZE_FACTOR = clamp(envNum('UNVERIFIED_WALLETS_SIZE_FACTOR', 0.7), 0.1, 1);
+// rivalutazione dei token senza coppia (secondi): schedule diversificata per tipo
+const NOPAIR_SCHEDULE_S = { EXPECTED_POOL: [45, 90, 180, 300, 600], PRE_MIGRATION: [300, 600, 900, 1800], UNKNOWN: [300, 600, 1200] };
+const AUDIT_FILE = path.join(DATA_DIR, 'audit.log');
+const AUDIT_MAX_BYTES = 1024 * 1024;
 const INSTANCE_ID = crypto.randomBytes(3).toString('hex').toUpperCase();
-const START_TIME = Date.now();
+const START_TIME = nowMs();
 
 // ============================================================================
 // HELPER
@@ -423,9 +549,10 @@ function ramp(x, x0, x1) {
 function sleep(ms) {
   return new Promise(function (resolve) { setTimeout(resolve, ms); });
 }
-
-function has(text, part) {
-  return String(text).indexOf(part) >= 0;
+// sleep iniettabile: i test e il replay azzerano le attese simulate (latenza paper)
+let sleepFn = sleep;
+function setSleep(fn) {
+  sleepFn = typeof fn === 'function' ? fn : sleep;
 }
 
 function bump(obj, key, n) {
@@ -495,15 +622,27 @@ function emptyFunnel(now) {
     also: {},
     rugReasons: {},
     rugWarns: {},
+    rugPendingWhy: {},
+    rugErrKinds: {},
+    rugPendingUnique: 0,
+    rugPendingExpired: 0,
+    rugPendingResolved: 0,
+    rugPendingWaitMs: 0,
+    checked: 0,
+    sightings: 0,
+    reevaluations: 0,
+    noPairKinds: {},
+    noPairSkipped: 0,
+    bySource: {},
     sources: {},
     last: { at: 0, found: 0, fresh: 0, evaluated: 0, noPair: 0, candidates: 0, bestScore: 0, reasons: {}, near: [] }
   };
 }
 
 function createInitialState() {
-  const now = Date.now();
+  const now = nowMs();
   return {
-    schema: 3,
+    schema: SCHEMA_VERSION,
     sessionId: crypto.randomBytes(4).toString('hex'),
     status: 'ACTIVE',
     pauseReason: '',
@@ -513,10 +652,18 @@ function createInitialState() {
     dayStartEquity: START_EQUITY,
     dayStartAt: now,
     hardHalt: false,
+    pauseCode: '',
+    killSwitch: false,
+    lossStreakBase: 0,
+    pausedAt: 0,
+    rugWatch: {},
+    baselineLog: [],
+    marketHealth: { state: 'OK', since: now, reason: '', lastOkAt: now },
     mintCooldowns: {},
     feesPaid: 0,
     slippagePaid: 0,
     rugLossPaid: 0,
+    writeOffLossPaid: 0,
     openPositions: [],
     closedTrades: [],
     equityHistory: [{ t: now, equity: START_EQUITY }],
@@ -541,7 +688,9 @@ function createInitialState() {
       maxConsecutiveLosses: 0,
       failedTx: 0,
       orphanFeesUsd: 0,
-      reconcileMismatch: 0
+      reconcileMismatch: 0,
+      writeOffs: 0,
+      unsellableEvents: 0
     },
     agents: {
       scanner: 'In attesa del primo ciclo...',
@@ -571,9 +720,36 @@ let state = createInitialState();
 let lastSaveAt = 0;
 let lastBackupAt = 0;
 
+// Maschera i segreti configurati in qualunque testo che finisce in log, API o console
+function redact(text) {
+  let out = String(text);
+  const secrets = [TG_BOT_TOKEN, DASHBOARD_TOKEN, CG_API_KEY, JUPITER_API_KEY, SOLANA_RPC_URL];
+  for (let i = 0; i < secrets.length; i++) {
+    const sec = secrets[i];
+    if (sec && sec.length >= 6 && out.indexOf(sec) >= 0) out = out.split(sec).join('***');
+  }
+  return out;
+}
+
+// Audit trail append-only (JSON per riga): sopravvive ai reset di sessione. Rotazione a 1 MB.
+function auditLog(event, data) {
+  try {
+    ensureDataDir();
+    try {
+      if (fs.existsSync(AUDIT_FILE) && fs.statSync(AUDIT_FILE).size > AUDIT_MAX_BYTES) fs.renameSync(AUDIT_FILE, AUDIT_FILE + '.1');
+    } catch (e) {
+      // la rotazione e best effort
+    }
+    const t = nowMs();
+    fs.appendFileSync(AUDIT_FILE, redact(JSON.stringify({ t: t, iso: new Date(t).toISOString(), instance: INSTANCE_ID, event: event, data: data || {} })) + NL, 'utf8');
+  } catch (err) {
+    console.error('[AUDIT] scrittura non riuscita:', err.message);
+  }
+}
+
 function addLog(message) {
-  const now = Date.now();
-  const text = String(message).slice(0, 300);
+  const now = nowMs();
+  const text = redact(String(message)).slice(0, 300);
   state.logs.unshift({ t: now, m: text });
   if (state.logs.length > 100) state.logs.length = 100;
   const tag = text.split(' ')[0];
@@ -589,10 +765,35 @@ function calcUnrealizedPnl() {
   return sum;
 }
 
+// Eta del prezzo di una posizione (Infinity = mai osservato) e stato di obsolescenza
+function priceAgeMs(pos, now) {
+  const t = num(pos && pos.lastPriceAt);
+  return t > 0 ? Math.max(0, (now === undefined ? nowMs() : now) - t) : Infinity;
+}
+function isPriceStale(pos, now) {
+  return priceAgeMs(pos, now) > PRICE_STALE_MS;
+}
+
+// Valore di marcatura PRUDENTE di una posizione (alimenta equity e limiti di rischio):
+//  - non liquidabile, o liquidita misurata pari a 0 -> 0 (nessun valore inventato)
+//  - prezzo non aggiornato -> mai oltre il costo residuo (le perdite si riconoscono, i profitti no)
+//  - altrimenti token x prezzo mid
+function positionMarkUsd(pos, now) {
+  const t = now === undefined ? nowMs() : now;
+  const tokens = num(pos.tokens);
+  if (!(tokens > 0)) return 0;
+  if (pos.sellState === 'UNSELLABLE') return 0;
+  if (pos.liqUsd === 0 && num(pos.lastLiqAt) > 0) return 0;
+  const raw = tokens * num(pos.currentPrice);
+  if (isPriceStale(pos, t)) return Math.min(raw, Math.max(0, num(pos.costBasisRemaining)));
+  return raw;
+}
+
 function calcOpenPositionsValue() {
   let sum = 0;
+  const now = nowMs();
   for (let i = 0; i < state.openPositions.length; i++) {
-    sum += num(state.openPositions[i].currentValueUsd);
+    sum += positionMarkUsd(state.openPositions[i], now);
   }
   return sum;
 }
@@ -613,7 +814,7 @@ function sampleHistory(h, max) {
 }
 
 function recordEquityPoint(force) {
-  const now = Date.now();
+  const now = nowMs();
   const eq = round(calcTotalEquity(), 4);
   if (eq > state.peakEquity) state.peakEquity = eq;
   const pnlPct = state.startEquity > 0 ? (eq - state.startEquity) / state.startEquity * 100 : 0;
@@ -643,39 +844,80 @@ function ensureDataDir() {
 
 // Scrittura immediata e atomica (tmp + rename). Copia di sicurezza state.json.bak al massimo
 // ogni STATE_BACKUP_EVERY_MS: se il file principale si corrompe si riparte dall ultima copia buona.
+// Scrittura atomica: file temporaneo + fsync + rename (+ fsync della directory, best effort)
+function writeFileAtomic(file, data) {
+  const tmp = file + '.tmp';
+  const buf = Buffer.from(data, 'utf8');
+  const fd = fs.openSync(tmp, 'w');
+  try {
+    let off = 0;
+    while (off < buf.length) off += fs.writeSync(fd, buf, off, buf.length - off);
+    try {
+      fs.fsyncSync(fd);
+    } catch (e) {
+      // alcuni filesystem non supportano fsync
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  fs.renameSync(tmp, file);
+  try {
+    const dfd = fs.openSync(path.dirname(file), 'r');
+    try {
+      fs.fsyncSync(dfd);
+    } catch (e) {
+      // best effort
+    }
+    fs.closeSync(dfd);
+  } catch (e) {
+    // su alcune piattaforme la directory non si apre
+  }
+}
+
 function saveState() {
+  // un istanza in STANDBY non scrive MAI lo stato: il file appartiene all istanza che detiene il lock
+  if (instanceStandby) return false;
   ensureDataDir();
   try {
-    const tmpFile = STATE_FILE + '.tmp';
-    fs.writeFileSync(tmpFile, JSON.stringify(state), 'utf8');
-    const now = Date.now();
+    snapshotAllRuntimes();
+    state.schema = SCHEMA_VERSION;
+    const now = nowMs();
     if (now - lastBackupAt >= STATE_BACKUP_EVERY_MS && fs.existsSync(STATE_FILE)) {
       try {
-        fs.copyFileSync(STATE_FILE, STATE_BACKUP_FILE);
-        lastBackupAt = now;
+        // in backup entra SOLO un file principale valido: un file danneggiato non sovrascrive mai la copia buona
+        const prev = fs.readFileSync(STATE_FILE, 'utf8');
+        const chk = JSON.parse(prev);
+        if (chk && typeof chk.availableCash === 'number') {
+          writeFileAtomic(STATE_BACKUP_FILE, prev);
+          lastBackupAt = now;
+        }
       } catch (e) {
         // il backup e best effort: non deve mai bloccare il salvataggio principale
       }
     }
-    fs.renameSync(tmpFile, STATE_FILE);
+    writeFileAtomic(STATE_FILE, JSON.stringify(state));
     lastSaveAt = now;
+    return true;
   } catch (err) {
     console.error('[STORAGE] Errore salvataggio stato:', err.message);
+    return false;
   }
 }
 
 // Scrittura periodica: al massimo una volta ogni STATE_SAVE_INTERVAL_MS
 function saveStateIfDue() {
-  if (Date.now() - lastSaveAt >= STATE_SAVE_INTERVAL_MS) saveState();
+  if (nowMs() - lastSaveAt >= STATE_SAVE_INTERVAL_MS) saveState();
 }
 
 // Riallinea i valori derivati di una posizione dopo ogni nuovo prezzo o vendita
 function revalue(pos) {
   pos.mult = pos.entryPrice > 0 ? pos.currentPrice / pos.entryPrice : 1;
   if (pos.mult > num(pos.peakMult)) pos.peakMult = pos.mult;
+  // valore grezzo al mid (invariato per compatibilita) e valore di marcatura prudente
   pos.currentValueUsd = pos.tokens * pos.currentPrice;
-  // PnL live = incassi parziali netti + valore di mercato residuo - esborso totale (size + fee di rete)
-  pos.pnlUsd = pos.realizedPartialUsd + pos.currentValueUsd - pos.outlayUsd;
+  pos.markUsd = positionMarkUsd(pos, nowMs());
+  // PnL = incassi parziali netti + valore di marcatura residuo - esborso totale (size + fee di rete)
+  pos.pnlUsd = pos.realizedPartialUsd + pos.markUsd - pos.outlayUsd;
   pos.pnlPct = pos.sizeUsd > 0 ? pos.pnlUsd / pos.sizeUsd * 100 : 0;
 }
 
@@ -686,7 +928,11 @@ function normalizePosition(p) {
   const pos = Object.assign({}, p);
   pos.entryPrice = num(pos.entryPrice);
   pos.entryMid = num(pos.entryMid) || pos.entryPrice;
-  pos.currentPrice = num(pos.currentPrice) || pos.entryPrice;
+  // prezzo corrente non valido: si riparte dall ingresso ma il prezzo risulta NON osservato (lastPriceAt = 0),
+  // quindi la marcatura resta prudente fino al primo tick reale
+  const cp = posOrNull(pos.currentPrice);
+  pos.currentPrice = cp !== null ? cp : pos.entryPrice;
+  pos.lastPriceAt = cp !== null ? num(pos.lastPriceAt) : 0;
   pos.sizeUsd = num(pos.sizeUsd);
   pos.decimals = Number.isFinite(Number(pos.decimals)) ? clamp(Math.floor(Number(pos.decimals)), 0, 12) : DEFAULT_TOKEN_DECIMALS;
   pos.realizedPartialUsd = num(pos.realizedPartialUsd);
@@ -703,10 +949,11 @@ function normalizePosition(p) {
   pos.feesUsd = num(pos.feesUsd);
   pos.slippageUsd = num(pos.slippageUsd);
   pos.entryLiqUsd = num(pos.entryLiqUsd);
-  pos.liqUsd = num(pos.liqUsd) || pos.entryLiqUsd;
-  pos.lastLiqAt = num(pos.lastLiqAt);
-  pos.lastPriceAt = num(pos.lastPriceAt);
-  pos.openedAt = num(pos.openedAt) || Date.now();
+  // LIQUIDITA: 0 e un dato reale (pool svuotata) e resta 0; null = mai misurata o non valida. Mai sostituita con quella d ingresso.
+  pos.liqUsd = nonNegOrNull(pos.liqUsd);
+  pos.liqKnown = pos.liqUsd !== null;
+  pos.lastLiqAt = pos.liqKnown ? num(pos.lastLiqAt) : 0;
+  pos.openedAt = num(pos.openedAt) || nowMs();
   pos.entryScore = num(pos.entryScore);
   pos.rentSol = num(pos.rentSol);
   pos.gasReserveSol = num(pos.gasReserveSol);
@@ -714,6 +961,14 @@ function normalizePosition(p) {
   pos.tp2 = !!pos.tp2 || pos.tp3;
   pos.tp1 = !!pos.tp1 || pos.tp2;
   pos.peakMult = num(pos.peakMult);
+  // identita della pool usata all ingresso (il monitor deve guardare QUELLA pool)
+  pos.pairAddress = typeof pos.pairAddress === 'string' ? pos.pairAddress : '';
+  pos.quoteMint = typeof pos.quoteMint === 'string' ? pos.quoteMint : '';
+  pos.poolKind = typeof pos.poolKind === 'string' && pos.poolKind ? pos.poolKind : 'CPMM';
+  pos.sellState = pos.sellState === 'UNSELLABLE' ? 'UNSELLABLE' : 'OK';
+  pos.unsellableSince = num(pos.unsellableSince);
+  pos.sellFailures = Math.max(0, Math.floor(num(pos.sellFailures)));
+  pos.lastSellError = typeof pos.lastSellError === 'string' ? pos.lastSellError : '';
   revalue(pos);
   return pos;
 }
@@ -759,6 +1014,10 @@ function mergeFunnel(base, p) {
   out.also = Object.assign({}, p.also || {});
   out.rugReasons = Object.assign({}, p.rugReasons || {});
   out.rugWarns = Object.assign({}, p.rugWarns || {});
+  out.rugPendingWhy = Object.assign({}, p.rugPendingWhy || {});
+  out.rugErrKinds = Object.assign({}, p.rugErrKinds || {});
+  out.noPairKinds = Object.assign({}, p.noPairKinds || {});
+  out.bySource = JSON.parse(JSON.stringify(p.bySource || {}));
   out.sources = Object.assign({}, p.sources || {});
   out.last = Object.assign({}, base.last, p.last || {});
   return out;
@@ -787,20 +1046,20 @@ function loadState() {
     if (fs.existsSync(STATE_FILE)) {
       // file presente ma inutilizzabile: lo conservo per analisi invece di sovrascriverlo
       try {
-        fs.renameSync(STATE_FILE, STATE_FILE + '.corrupt-' + Date.now());
+        fs.renameSync(STATE_FILE, STATE_FILE + '.corrupt-' + nowMs());
       } catch (e) {
         console.error('[STORAGE] Impossibile archiviare il file corrotto:', e.message);
       }
     }
     state = createInitialState();
     saveState();
-    return;
+    return 'fresh';
   }
 
   const base = createInitialState();
   const savedStats = parsed.stats || {};
   state = Object.assign({}, base, parsed, {
-    schema: 3,
+    schema: SCHEMA_VERSION,
     stats: Object.assign({}, base.stats, savedStats),
     agents: Object.assign({}, base.agents, parsed.agents || {}),
     openPositions: Array.isArray(parsed.openPositions) ? parsed.openPositions.map(normalizePosition) : [],
@@ -814,6 +1073,15 @@ function loadState() {
     feesPaid: num(parsed.feesPaid),
     slippagePaid: num(parsed.slippagePaid),
     rugLossPaid: num(parsed.rugLossPaid),
+    writeOffLossPaid: num(parsed.writeOffLossPaid),
+    hardHalt: !!parsed.hardHalt,
+    killSwitch: !!parsed.killSwitch,
+    lossStreakBase: num(parsed.lossStreakBase),
+    pausedAt: num(parsed.pausedAt),
+    rugWatch: parsed.rugWatch && typeof parsed.rugWatch === 'object' ? parsed.rugWatch : {},
+    pauseCode: typeof parsed.pauseCode === 'string' ? parsed.pauseCode : '',
+    baselineLog: Array.isArray(parsed.baselineLog) ? parsed.baselineLog.slice(0, 50) : [],
+    marketHealth: Object.assign({}, base.marketHealth, parsed.marketHealth || {}),
     gas: Object.assign({}, base.gas, parsed.gas || {}),
     funnel: mergeFunnel(base.funnel, parsed.funnel),
     recentRejects: Array.isArray(parsed.recentRejects) ? parsed.recentRejects.slice(0, REJECTS_MAX) : []
@@ -849,7 +1117,11 @@ function loadState() {
 
   if (!(num(parsed.dayStartEquity) > 0)) {
     state.dayStartEquity = calcTotalEquity();
-    state.dayStartAt = Date.now();
+    state.dayStartAt = nowMs();
+  }
+  if (num(parsed.schema) < SCHEMA_VERSION) {
+    addLog('SYSTEM MIGRAZIONE stato schema ' + num(parsed.schema) + ' -> ' + SCHEMA_VERSION + ' (nuovi campi con valori prudenti)');
+    auditLog('state-migration', { from: num(parsed.schema), to: SCHEMA_VERSION });
   }
   addLog('SYSTEM Ripristinato stato da ' + (fromBackup ? 'BACKUP' : 'disco') + ' (' + state.openPositions.length + ' posizioni aperte)');
 
@@ -861,6 +1133,7 @@ function loadState() {
     const issues = auditPosition(state.openPositions[j]);
     if (issues.length > 0) addLog('SYSTEM AUDIT ' + state.openPositions[j].ticker + ': ' + issues.join(', '));
   }
+  return fromBackup ? 'backup' : 'loaded';
 }
 
 // ============================================================================
@@ -882,14 +1155,64 @@ const ENDPOINT_GAP_MS = {
   'rugcheck': 700,
   'gecko': 4000,
   'jup-tokens': 2500,
-  'ds-monitor': 400
+  'ds-monitor': 400,
+  'ds-entry': 1200,
+  'solana-rpc': 250
 };
 
 function netState(key) {
   if (!netStats[key]) {
-    netStats[key] = { until: 0, fails: 0, rlStreak: 0, nextSlot: 0, calls: 0, ok: 0, err: 0, rl: 0, lastOkAt: 0 };
+    netStats[key] = {
+      until: 0, fails: 0, rlStreak: 0, nextSlot: 0, calls: 0, ok: 0, err: 0, rl: 0, lastOkAt: 0,
+      // v3.2.0: telemetria che distingue le cause (429 reali, attese locali, 5xx, timeout, auth) e il ritmo locale delle richieste
+      skipped: 0, s4xx: 0, s5xx: 0, timeouts: 0, auth: 0, lastStatus: 0, lastRetryAfterMs: 0, retryAfterSeen: 0,
+      stamps: [], rlRpm: [], lastRlAt: 0
+    };
   }
   return netStats[key];
+}
+
+// Limiti DOCUMENTATI (richieste/minuto) degli endpoint usati. Fonti ufficiali consultate il 2026-12-06:
+//  - DexScreener (docs.dexscreener.com/api/reference): profili/boost 60 rpm; pairs/tokens/search 300 rpm
+//  - GeckoTerminal keyless (docs.coingecko.com, Keyless Public API): circa 10 chiamate/min, pool IP condiviso e dinamico
+// Jupiter e RugCheck: limiti non verificati con una fonte ufficiale (campo assente).
+const DOC_LIMITS_RPM = { 'ds-profiles': 60, 'ds-boosts': 60, 'ds-boosts-top': 60, 'ds-tokens': 300, 'ds-pairs': 300, 'ds-monitor': 300, 'ds-entry': 300, 'gecko': 10 };
+const HOST_OF_KEY = {
+  'ds-profiles': 'dexscreener', 'ds-boosts': 'dexscreener', 'ds-tokens': 'dexscreener', 'ds-pairs': 'dexscreener', 'ds-monitor': 'dexscreener', 'ds-entry': 'dexscreener',
+  'gecko': 'geckoterminal', 'jupiter': 'jupiter', 'jup-tokens': 'jupiter', 'rugcheck': 'rugcheck', 'solana-rpc': 'solana-rpc', 'telegram': 'telegram'
+};
+// richieste contemporanee massime per HOST (isolamento dei guasti e rispetto dei limiti condivisi)
+const HOST_MAX_CONCURRENT = { dexscreener: 3, geckoterminal: 1, jupiter: 2, rugcheck: 2, 'solana-rpc': 2, telegram: 2 };
+const hostState = {};
+
+function hostSlot(host) {
+  if (!hostState[host]) hostState[host] = { active: 0 };
+  return hostState[host];
+}
+
+// Attende uno slot di concorrenza sull host; a coda piena (attesa eccessiva) rinuncia come un cooldown locale
+async function acquireHost(host, key) {
+  const hs = hostSlot(host);
+  const max = HOST_MAX_CONCURRENT[host] || 4;
+  let waited = 0;
+  while (hs.active >= max) {
+    if (waited >= 6000) throw makeNetError('coda host ' + host + ' piena', { code: 'COOLDOWN', endpoint: key });
+    await sleepFn(50);
+    waited += 50;
+  }
+  hs.active++;
+}
+
+function releaseHost(host) {
+  const hs = hostSlot(host);
+  hs.active = Math.max(0, hs.active - 1);
+}
+
+// richieste inviate nell ultimo minuto (ritmo LOCALE) e aggiornamento della finestra
+function localRpm(st, now) {
+  const cutoff = now - 60000;
+  while (st.stamps.length > 0 && st.stamps[0] < cutoff) st.stamps.shift();
+  return st.stamps.length;
 }
 
 function endpointKey(url) {
@@ -898,6 +1221,7 @@ function endpointKey(url) {
   if (url.indexOf('token-boosts') >= 0) return 'ds-boosts';
   if (url.indexOf('token-profiles') >= 0) return 'ds-profiles';
   if (url.indexOf('/latest/dex/tokens/') >= 0 || url.indexOf('/tokens/v1/') >= 0) return 'ds-tokens';
+  if (url.indexOf('/latest/dex/pairs/') >= 0) return 'ds-pairs';
   if (url.indexOf('rugcheck.xyz') >= 0) return 'rugcheck';
   if (url.indexOf('api.telegram.org') >= 0) return 'telegram';
   if (url.indexOf('geckoterminal.com') >= 0 || url.indexOf('api.coingecko.com') >= 0) return 'gecko';
@@ -905,7 +1229,7 @@ function endpointKey(url) {
 }
 
 function setCooldown(key, ms) {
-  const until = Date.now() + ms;
+  const until = nowMs() + ms;
   netState(key).until = until;
   cooldowns[key] = until;
 }
@@ -923,7 +1247,7 @@ function isRateLimited(err) {
 // Logga un errore di sorgente al massimo una volta al minuto per sorgente
 function noteSourceError(key, err) {
   if (err && err.code === 'COOLDOWN') return;
-  const now = Date.now();
+  const now = nowMs();
   if (now - (errorLogAt[key] || 0) < 60000) return;
   errorLogAt[key] = now;
   const why = err && err.name === 'AbortError' ? 'timeout' : (err && err.message ? err.message : 'errore');
@@ -931,7 +1255,7 @@ function noteSourceError(key, err) {
 }
 
 function noteRateLimit(key, waitMs) {
-  const now = Date.now();
+  const now = nowMs();
   if (now - (errorLogAt['rl-' + key] || 0) < 60000) return;
   errorLogAt['rl-' + key] = now;
   addLog('SYSTEM HTTP 429 su ' + key + ': backoff ' + Math.round(waitMs / 1000) + 's, il bot continua');
@@ -949,7 +1273,7 @@ function retryAfterMs(res) {
   const secs = parseFloat(h);
   if (Number.isFinite(secs)) return clamp(secs * 1000, 0, RATE_LIMIT_MAX_COOLDOWN_MS);
   const when = Date.parse(h);
-  return Number.isFinite(when) ? clamp(when - Date.now(), 0, RATE_LIMIT_MAX_COOLDOWN_MS) : 0;
+  return Number.isFinite(when) ? clamp(when - nowMs(), 0, RATE_LIMIT_MAX_COOLDOWN_MS) : 0;
 }
 
 // Cooldown 429 per endpoint. DexScreener ammette 300 richieste al minuto sugli endpoint dei token e il bot ne fa circa 2:
@@ -968,7 +1292,7 @@ function backoff429(streak, key) {
 async function waitSlot(key, st) {
   const gap = ENDPOINT_GAP_MS[key] || 0;
   if (gap <= 0) return;
-  const now = Date.now();
+  const now = nowMs();
   const slot = Math.max(now, st.nextSlot || 0);
   // la coda massima scala con la cadenza: con gap lunghi (gecko 4s) devono poter attendere almeno 2 chiamate
   const maxWait = Math.max(MAX_QUEUE_WAIT_MS, gap * 2);
@@ -976,60 +1300,118 @@ async function waitSlot(key, st) {
     throw makeNetError('coda ' + key + ' piena', { code: 'COOLDOWN', endpoint: key });
   }
   st.nextSlot = slot + gap;
-  if (slot > now) await sleep(slot - now);
+  if (slot > now) await sleepFn(slot - now);
 }
 
 function cooldownError(key, until) {
-  return makeNetError('cooldown ' + key + ' ancora ' + Math.ceil((until - Date.now()) / 1000) + 's', { code: 'COOLDOWN', endpoint: key });
+  return makeNetError('cooldown ' + key + ' ancora ' + Math.ceil((until - nowMs()) / 1000) + 's', { code: 'COOLDOWN', endpoint: key });
 }
 
 async function fetchJson(url, timeoutMs, extraHeaders, opts) {
   const o = opts || {};
   const key = o.key || endpointKey(url);
   const st = netState(key);
+  const host = HOST_OF_KEY[key] || 'other';
   const maxRetries = Math.max(0, Math.floor(num(o.retries)));
   for (let attempt = 0; ; attempt++) {
-    if ((st.until || 0) > Date.now()) throw cooldownError(key, st.until);
+    if ((st.until || 0) > nowMs()) {
+      st.skipped++;
+      throw cooldownError(key, st.until);
+    }
     await waitSlot(key, st);
-    if ((st.until || 0) > Date.now()) throw cooldownError(key, st.until);
+    if ((st.until || 0) > nowMs()) {
+      st.skipped++;
+      throw cooldownError(key, st.until);
+    }
+    await acquireHost(host, key);
     st.calls++;
+    const sentAt = nowMs();
+    st.stamps.push(sentAt);
     const controller = new AbortController();
     const timer = setTimeout(function () { controller.abort(); }, timeoutMs || 8000);
     try {
       const headers = Object.assign({ 'Accept': 'application/json', 'User-Agent': 'GeminiBot/' + VERSION }, extraHeaders || {});
-      const res = await fetch(url, { signal: controller.signal, headers: headers });
+      const init = { signal: controller.signal, headers: headers };
+      if (o.method === 'POST') {
+        init.method = 'POST';
+        init.body = typeof o.body === 'string' ? o.body : JSON.stringify(o.body || {});
+        init.headers = Object.assign({ 'Content-Type': 'application/json' }, headers);
+      }
+      const res = await fetch(url, init);
+      st.lastStatus = res.status;
       if (res.status === 429) {
         st.rl++;
         st.rlStreak++;
-        const wait = retryAfterMs(res) || backoff429(st.rlStreak, key);
+        // ritmo LOCALE al momento del 429: serve a capire se il limite e stato superato dal bot o da un limite esterno/condiviso
+        st.rlRpm.push(localRpm(st, sentAt));
+        if (st.rlRpm.length > 30) st.rlRpm.shift();
+        st.lastRlAt = sentAt;
+        const ra = retryAfterMs(res);
+        st.lastRetryAfterMs = ra;
+        if (ra > 0) st.retryAfterSeen++;
+        const wait = ra || backoff429(st.rlStreak, key);
         setCooldown(key, wait);
         noteRateLimit(key, wait);
         throw makeNetError('HTTP 429 ' + key, { status: 429, endpoint: key });
       }
-      if (!res.ok) throw makeNetError('HTTP ' + res.status + ' ' + key, { status: res.status, endpoint: key });
+      if (!res.ok) {
+        if (res.status === 401 || res.status === 403) st.auth++;
+        else if (res.status >= 500) st.s5xx++;
+        else st.s4xx++;
+        throw makeNetError('HTTP ' + res.status + ' ' + key, { status: res.status, endpoint: key });
+      }
       const data = await res.json();
       st.ok++;
       st.fails = 0;
       st.rlStreak = 0;
-      st.lastOkAt = Date.now();
+      st.lastOkAt = nowMs();
       return data;
     } catch (err) {
       if (err && (err.code === 'COOLDOWN' || err.status === 429)) throw err;
       st.err++;
+      if (err && err.name === 'AbortError') st.timeouts++;
       const status = err && err.status !== undefined ? err.status : undefined;
       const endpointFault = status === undefined || status >= 500 || status === 401 || status === 403;
       if (endpointFault) st.fails++;
       const retryable = status === undefined || status >= 500;
       if (retryable && attempt < maxRetries) {
-        await sleep(Math.round(250 * Math.pow(2, attempt) * (0.7 + Math.random() * 0.6)));
+        await sleepFn(Math.round(250 * Math.pow(2, attempt) * (0.7 + Math.random() * 0.6)));
         continue;
       }
       if (endpointFault && st.fails >= 4) setCooldown(key, Math.min(60000, 2000 * Math.pow(2, st.fails - 4)));
       throw err;
     } finally {
       clearTimeout(timer);
+      releaseHost(host);
     }
   }
+}
+
+// Telemetria di rete per sorgente: contatori separati per causa e indicazione sull origine dei 429 (non una prova)
+function networkTelemetry() {
+  const out = {};
+  const now = nowMs();
+  Object.keys(netStats).forEach(function (k) {
+    const st = netStats[k];
+    const doc = DOC_LIMITS_RPM[k];
+    let maxRlRpm = 0;
+    for (let i = 0; i < st.rlRpm.length; i++) if (st.rlRpm[i] > maxRlRpm) maxRlRpm = st.rlRpm[i];
+    let verdict = '';
+    if (st.rl > 0 && doc) {
+      verdict = maxRlRpm < doc * 0.5
+        ? 'indicazione: 429 ricevuti con ritmo locale (max ' + maxRlRpm + '/min) sotto la meta del limite documentato (' + doc + '/min): probabile limite condiviso o dinamico lato provider'
+        : 'indicazione: il ritmo locale al momento dei 429 (max ' + maxRlRpm + '/min) era vicino al limite documentato (' + doc + '/min)';
+    } else if (st.rl > 0) {
+      verdict = 'limite documentato non verificato: ritmo locale max ' + maxRlRpm + '/min al momento dei 429';
+    }
+    out[k] = {
+      calls: st.calls, ok: st.ok, err: st.err, rl429: st.rl, cooldownMs: Math.max(0, (st.until || 0) - now),
+      skippedLocal: st.skipped, s4xx: st.s4xx, s5xx: st.s5xx, timeouts: st.timeouts, auth: st.auth,
+      lastStatus: st.lastStatus, retryAfterSeen: st.retryAfterSeen, localRpm: localRpm(st, now),
+      docRpm: doc === undefined ? null : doc, maxLocalRpmAt429: maxRlRpm, verdict429: verdict
+    };
+  });
+  return out;
 }
 
 // ============================================================================
@@ -1041,8 +1423,20 @@ function pairLiq(p) {
 
 // Mappa mint -> miglior coppia Solana (maggiore liquidita) da DexScreener.
 // Endpoint principale /latest/dex/tokens, fallback automatico su /tokens/v1/solana.
+function pairQuoteMint(p) {
+  return p && p.quoteToken && typeof p.quoteToken.address === 'string' ? p.quoteToken.address : '';
+}
+
+// Una coppia e UTILIZZABILE se ha quote ammesso, liquidita e prezzo positivi e un indirizzo di pool
+function pairUsable(p) {
+  return !!p && QUOTE_OK[pairQuoteMint(p)] === 1 && pairLiq(p) > 0 && posOrNull(p.priceUsd) !== null &&
+    typeof p.pairAddress === 'string' && p.pairAddress.length > 0;
+}
+
+// Per ogni mint si sceglie la migliore coppia UTILIZZABILE (quote ammesso, liquidita e prezzo validi);
+// solo se non ne esiste nessuna si ritorna la coppia piu liquida, cosi i gate riportano il motivo reale dello scarto.
 async function dsTokens(mints, netKey) {
-  const best = new Map();
+  const all = new Map();
   for (let i = 0; i < mints.length; i += 30) {
     const chunk = mints.slice(i, i + 30);
     const urls = [
@@ -1068,11 +1462,52 @@ async function dsTokens(mints, netKey) {
       if (!p || p.chainId !== 'solana' || !p.baseToken || !p.baseToken.address) continue;
       const addr = p.baseToken.address;
       if (chunk.indexOf(addr) < 0) continue;
-      const cur = best.get(addr);
-      if (!cur || pairLiq(p) > pairLiq(cur)) best.set(addr, p);
+      if (!all.has(addr)) all.set(addr, []);
+      all.get(addr).push(p);
     }
   }
+  const best = new Map();
+  all.forEach(function (list, addr) {
+    let pick = null;
+    let pickUsable = false;
+    for (let i = 0; i < list.length; i++) {
+      const p = list[i];
+      const usable = pairUsable(p);
+      if (!pick || (usable && !pickUsable) || (usable === pickUsable && pairLiq(p) > pairLiq(pick))) {
+        pick = p;
+        pickUsable = usable;
+      }
+    }
+    if (pick) {
+      pick._candidates = list.length;
+      pick._usable = pickUsable;
+      best.set(addr, pick);
+    }
+  });
   return best;
+}
+
+// Dati di POOL specifiche (indirizzo di coppia): serve a monitorare sempre la stessa pool dell ingresso.
+// Ritorna Map pairAddress -> pair. Fino a 30 indirizzi per richiesta (limite DexScreener 300 richieste/minuto).
+async function dsPairs(pairAddrs, netKey) {
+  const out = new Map();
+  const list = [];
+  for (let i = 0; i < pairAddrs.length; i++) {
+    if (typeof pairAddrs[i] === 'string' && pairAddrs[i].length > 0 && list.indexOf(pairAddrs[i]) < 0) list.push(pairAddrs[i]);
+  }
+  for (let i = 0; i < list.length; i += 30) {
+    const chunk = list.slice(i, i + 30);
+    const data = await fetchJson('https://api.dexscreener.com/latest/dex/pairs/solana/' + chunk.join(','), 9000, null, { retries: 1, key: netKey || 'ds-pairs' });
+    let pairs = [];
+    if (data && Array.isArray(data.pairs)) pairs = data.pairs;
+    else if (Array.isArray(data)) pairs = data;
+    else if (data && data.pair && typeof data.pair === 'object') pairs = [data.pair];
+    for (let k = 0; k < pairs.length; k++) {
+      const p = pairs[k];
+      if (p && p.chainId === 'solana' && typeof p.pairAddress === 'string' && chunk.indexOf(p.pairAddress) >= 0) out.set(p.pairAddress, p);
+    }
+  }
+  return out;
 }
 
 // Prezzi USD da Jupiter in una sola chiamata. Accetta il formato v3 ({mint: {usdPrice}})
@@ -1100,7 +1535,7 @@ function setSolPrice(p) {
   const v = num(p);
   if (v > 5 && v < 5000) {
     solPriceUsd = v;
-    solPriceAt = Date.now();
+    solPriceAt = nowMs();
   }
 }
 
@@ -1109,7 +1544,7 @@ function getSolUsd() {
 }
 
 async function refreshSolPriceIfStale() {
-  if (Date.now() - solPriceAt < SOL_PRICE_MAX_AGE_MS) return;
+  if (nowMs() - solPriceAt < SOL_PRICE_MAX_AGE_MS) return;
   // Jupiter per primo (nessun 429 osservato); DexScreener solo come ripiego
   try {
     const jp = await jupiterPrices([SOL_MINT]);
@@ -1163,50 +1598,235 @@ let lastDsForceAt = 0;
 // Dati del monitor: Jupiter come fonte primaria dei prezzi; DexScreener solo per i token che
 // Jupiter non quota e, a bassa frequenza, per la liquidita. In ALERT MODE (forceLiq) la liquidita
 // si rilegge a ogni tick (con distanza minima DS_FORCE_MIN_GAP_MS). Ritorna Map mint -> {price, source, liq}
-async function fetchMonitorData(mints, forceLiq) {
-  const now = Date.now();
+// Dati di mercato per il monitor, con PROVENIENZA e FRESCHEZZA di ogni lettura:
+//  - prezzo: Jupiter (primario) e, se disponibile, prezzo della POOL specifica (DexScreener pair) per il controllo di coerenza
+//  - liquidita: SOLO della pool specifica dell ingresso (pairsByMint), mai di una coppia diversa scelta in automatico
+// Il Map ritornato ha una proprieta .meta con lo stato delle fonti (per distinguere un blackout globale
+// dall assenza di quotazione di un singolo token).
+async function fetchMonitorData(mints, forceLiq, pairsByMint) {
+  if (marketFeed && typeof marketFeed.monitorData === 'function') return marketFeed.monitorData(mints, forceLiq, pairsByMint || {});
+  const now = nowMs();
   const result = new Map();
+  const meta = { jupOk: false, jupAlive: false, dsQueried: false, dsOk: null, dsAlive: false, jupError: '', dsError: '' };
+  result.meta = meta;
+  const pbm = pairsByMint && typeof pairsByMint === 'object' ? pairsByMint : {};
   let jup = new Map();
   const ids = mints.slice();
-  if (now - solPriceAt >= SOL_PRICE_MAX_AGE_MS && ids.indexOf(SOL_MINT) < 0) ids.push(SOL_MINT);
+  // SOL e il canarino di vitalita del provider (e fornisce il prezzo SOL/USD)
+  if (ids.indexOf(SOL_MINT) < 0) ids.push(SOL_MINT);
   try {
     jup = await jupiterPrices(ids);
+    meta.jupOk = true;
+    meta.jupAlive = jup.has(SOL_MINT) || jup.size > 0;
   } catch (err) {
     noteSourceError('jupiter', err);
+    meta.jupError = err && err.message ? String(err.message).slice(0, 80) : 'errore';
   }
   if (jup.has(SOL_MINT)) setSolPrice(jup.get(SOL_MINT));
   jup.forEach(function (price, mint) {
-    if (mint !== SOL_MINT) result.set(mint, { price: price, source: 'jupiter', liq: null });
+    if (mint !== SOL_MINT) {
+      result.set(mint, { price: price, source: 'jupiter', priceAt: now, liq: null, liqAt: 0, liqSource: '', pairAddress: pbm[mint] || '', dsPrice: null, divergencePct: null, quality: 'OK' });
+    }
   });
 
   const missing = mints.filter(function (m) { return !jup.has(m); });
   const liqDue = now - lastLiqCheckAt >= LIQ_CHECK_INTERVAL_MS || (!!forceLiq && now - lastDsForceAt >= DS_FORCE_MIN_GAP_MS);
   const fallbackDue = missing.length > 0 && now - lastDsFallbackAt >= DS_FALLBACK_MIN_GAP_MS;
-  if (fallbackDue || liqDue) {
+  if ((fallbackDue || liqDue) && mints.length > 0) {
     if (fallbackDue) lastDsFallbackAt = now;
     if (forceLiq) lastDsForceAt = now;
+    meta.dsQueried = true;
     try {
-      const ds = await dsTokens(mints, 'ds-monitor');
-      lastLiqCheckAt = now;
+      // pool specifiche (indirizzo noto) e, solo per posizioni senza indirizzo (stato legacy), la migliore coppia del token
+      const withPair = [];
+      const withoutPair = [];
       for (let i = 0; i < mints.length; i++) {
-        const p = ds.get(mints[i]);
+        if (pbm[mints[i]]) withPair.push(mints[i]);
+        else withoutPair.push(mints[i]);
+      }
+      const byAddr = withPair.length > 0 ? await dsPairs(withPair.map(function (m) { return pbm[m]; }), 'ds-monitor') : new Map();
+      const byMint = withoutPair.length > 0 ? await dsTokens(withoutPair, 'ds-monitor') : new Map();
+      meta.dsOk = true;
+      lastLiqCheckAt = now;
+      let any = 0;
+      for (let i = 0; i < mints.length; i++) {
+        const mint = mints[i];
+        const p = pbm[mint] ? byAddr.get(pbm[mint]) : byMint.get(mint);
         if (!p) continue;
-        const price = parseFloat(p.priceUsd);
+        // coerenza pool/token: la pool deve avere il token monitorato come base
+        if (p.baseToken && p.baseToken.address && p.baseToken.address !== mint) continue;
+        any++;
+        const dsPrice = posOrNull(p.priceUsd);
         // liquidita assente nel dato = sconosciuta (null): un valore 0 reale indica invece pool svuotata
-        const liqKnown = !!p.liquidity && p.liquidity.usd !== undefined && p.liquidity.usd !== null;
+        const liqKnown = !!p.liquidity && p.liquidity.usd !== undefined && p.liquidity.usd !== null && nonNegOrNull(p.liquidity.usd) !== null;
         const liq = liqKnown ? pairLiq(p) : null;
-        const cur = result.get(mints[i]);
+        const cur = result.get(mint);
         if (cur) {
           cur.liq = liq;
-        } else if (Number.isFinite(price) && price > 0) {
-          result.set(mints[i], { price: price, source: 'dexscreener', liq: liq });
+          cur.liqAt = liq !== null ? now : 0;
+          cur.liqSource = 'dexscreener';
+          cur.pairAddress = p.pairAddress || cur.pairAddress;
+          cur.dsPrice = dsPrice;
+          if (dsPrice !== null) {
+            cur.divergencePct = Math.abs(cur.price / dsPrice - 1) * 100;
+            if (cur.divergencePct > MONITOR_MAX_DIVERGENCE_PCT) {
+              // fonti discordanti: per le uscite si adotta il prezzo PIU BASSO (prudenza) e si segnala la qualita
+              cur.quality = 'DIVERGENT';
+              if (dsPrice < cur.price) {
+                cur.price = dsPrice;
+                cur.source = 'dexscreener-pair(divergente)';
+              }
+            }
+          }
+        } else if (dsPrice !== null) {
+          result.set(mint, { price: dsPrice, source: 'dexscreener-pair', priceAt: now, liq: liq, liqAt: liq !== null ? now : 0, liqSource: 'dexscreener', pairAddress: p.pairAddress || '', dsPrice: dsPrice, divergencePct: null, quality: 'OK' });
         }
       }
+      meta.dsAlive = any > 0;
     } catch (err) {
+      meta.dsOk = false;
+      meta.dsError = err && err.message ? String(err.message).slice(0, 80) : 'errore';
       noteSourceError('dexscreener', err);
     }
   }
   return result;
+}
+
+// Stato di salute dei dati di mercato. Distingue il BLACKOUT GLOBALE (nessun provider risponde con dati)
+// dall assenza di quotazione di un singolo token (provider vivi). Durante il blackout:
+//  - nuovi ingressi bloccati (anche per MARKET_RECOVERY_MS dopo il ripristino)
+//  - allarme Telegram e audit
+//  - posizioni marcate con prezzo non aggiornato; la protezione NO-BID NON vende a prezzi inesistenti
+function assessMarketHealth(data, now, opts) {
+  const idle = !!(opts && opts.idle);
+  const meta = data && data.meta ? data.meta : { jupAlive: !!(data && data.size > 0), dsQueried: false, dsOk: null, dsAlive: false };
+  const mh = state.marketHealth;
+  const anyData = !!(data && data.size > 0);
+  const providersAlive = !!(meta.jupAlive || meta.dsAlive || anyData);
+  // un provider e dichiarato morto solo con evidenza: errore esplicito oppure DS interrogato senza esito
+  const dsFailed = meta.dsQueried && !meta.dsAlive;
+  const jupFailed = !meta.jupOk || !meta.jupAlive;
+  if (idle && !providersAlive) {
+    // a riposo (nessuna posizione aperta) la sonda e solo informativa: gli ingressi hanno comunque la verifica del prezzo fresco
+    mh.degraded = ['jupiter'];
+    return { globalOutage: false, providersAlive: false, state: mh.state };
+  }
+  if (!providersAlive) {
+    mh.badTicks = num(mh.badTicks) + 1;
+    const confirmed = dsFailed || mh.badTicks >= 2;
+    if (confirmed && mh.state !== 'OUTAGE') {
+      mh.state = 'OUTAGE';
+      mh.since = now;
+      mh.reason = 'nessun provider di prezzo risponde (Jupiter: ' + (meta.jupError || 'nessun dato') + ', DexScreener: ' + (meta.dsError || 'nessun dato') + ')';
+      mh.alertedAt = now;
+      addLog('SYSTEM DATI DI MERCATO NON DISPONIBILI: ' + mh.reason + '. Nuovi ingressi bloccati, posizioni con prezzo non aggiornato.');
+      sendTelegramMessage('ALLARME DATI DI MERCATO' + NL + mh.reason + NL + 'Nuovi ingressi bloccati. Le posizioni aperte risultano con prezzo NON aggiornato e NON liquidabile finche le fonti non tornano.');
+      auditLog('market-outage-start', { reason: mh.reason, openPositions: state.openPositions.length });
+    } else if (mh.state === 'OUTAGE' && state.openPositions.length > 0 && now - num(mh.alertedAt) >= OUTAGE_REALERT_MS) {
+      mh.alertedAt = now;
+      sendTelegramMessage('DATI DI MERCATO ANCORA ASSENTI da ' + Math.round((now - num(mh.since)) / 60000) + ' min' + NL + 'Posizioni aperte: ' + state.openPositions.length + ' (prezzo non aggiornato).');
+    }
+  } else {
+    mh.badTicks = 0;
+    mh.lastOkAt = now;
+    if (mh.state === 'OUTAGE') {
+      mh.state = 'RECOVERING';
+      mh.recoverFrom = now;
+      addLog('SYSTEM Dati di mercato ripristinati dopo ' + Math.round((now - num(mh.since)) / 1000) + 's: ingressi ancora sospesi per ' + Math.round(MARKET_RECOVERY_MS / 1000) + 's');
+      auditLog('market-outage-end', { durationMs: now - num(mh.since) });
+    } else if (mh.state === 'RECOVERING' && now - num(mh.recoverFrom) >= MARKET_RECOVERY_MS) {
+      mh.state = 'OK';
+      mh.since = now;
+      mh.reason = '';
+    }
+  }
+  mh.degraded = [];
+  if (providersAlive && jupFailed) mh.degraded.push('jupiter');
+  if (providersAlive && dsFailed) mh.degraded.push('dexscreener');
+  return { globalOutage: !providersAlive && mh.state === 'OUTAGE', providersAlive: providersAlive, state: mh.state };
+}
+
+// Motivo per cui un NUOVO ingresso e vietato in questo momento ('' = consentito)
+function entryBlockReason() {
+  if (state.killSwitch) return 'KILL SWITCH attivo: nessun nuovo ingresso';
+  if (state.hardHalt) return 'HARD FLOOR attivo: nessun nuovo ingresso';
+  if (state.status !== 'ACTIVE') return 'bot in pausa' + (state.pauseReason ? ' (' + state.pauseReason + ')' : '');
+  if (MAX_FEE_DRAG_PCT > 0 && num(state.startEquity) > 0 && num(state.feesPaid) / state.startEquity * 100 > MAX_FEE_DRAG_PCT) {
+    return 'fee cumulate ' + (num(state.feesPaid) / state.startEquity * 100).toFixed(1) + '% del capitale iniziale (> ' + MAX_FEE_DRAG_PCT + '%)';
+  }
+  const mh = state.marketHealth || {};
+  if (mh.state === 'OUTAGE') return 'dati di mercato non disponibili: ' + (mh.reason || 'blackout dei provider');
+  if (mh.state === 'RECOVERING') return 'dati di mercato appena ripristinati: attesa di stabilita';
+  return '';
+}
+
+// Stato del dato di una posizione (per dashboard e diagnostica)
+function positionDataState(pos, rt, now, globalOutage) {
+  if (pos.sellState === 'UNSELLABLE') return 'UNSELLABLE';
+  if (pos.liqUsd === 0 && num(pos.lastLiqAt) > 0) return 'POOL_EMPTY';
+  if (globalOutage) return 'PROVIDER_OUTAGE';
+  if (rt && num(rt.missSince) > 0) return 'NO_QUOTE';
+  if (isPriceStale(pos, now)) return 'STALE_PRICE';
+  return 'FRESH';
+}
+
+// Prezzo di ingresso FRESCO e VERIFICATO. Mai un dato vecchio: se nessuna fonte risponde l ingresso e rifiutato.
+// Fonti: Jupiter (token) e DexScreener sulla POOL esatta del segnale. Se entrambe rispondono devono concordare;
+// il mid usato e il piu ALTO dei due (prudenza per un acquisto).
+async function freshEntryPrice(c) {
+  if (marketFeed && typeof marketFeed.entryPrice === 'function') return marketFeed.entryPrice(c);
+  const out = { ok: false, price: null, source: '', at: 0, reason: '', jup: null, ds: null, dsLiq: null, divergencePct: null };
+  const jobs = [];
+  jobs.push(jupiterPrices([c.mint]).then(function (m) {
+    return { k: 'jup', v: posOrNull(m.get(c.mint)) };
+  }).catch(function (e) {
+    noteSourceError('jupiter', e);
+    return { k: 'jup', v: null };
+  }));
+  if (c.pairAddress) {
+    jobs.push(dsPairs([c.pairAddress], 'ds-entry').then(function (m) {
+      const p = m.get(c.pairAddress);
+      if (!p) return { k: 'ds', v: null };
+      if (p.baseToken && p.baseToken.address && p.baseToken.address !== c.mint) return { k: 'ds', v: null, mismatch: true };
+      const liq = p.liquidity && p.liquidity.usd !== undefined && p.liquidity.usd !== null ? nonNegOrNull(p.liquidity.usd) : null;
+      return { k: 'ds', v: posOrNull(p.priceUsd), liq: liq };
+    }).catch(function (e) {
+      noteSourceError('dexscreener', e);
+      return { k: 'ds', v: null };
+    }));
+  }
+  const res = await Promise.all(jobs);
+  for (let i = 0; i < res.length; i++) {
+    if (res[i].k === 'jup') out.jup = res[i].v;
+    if (res[i].k === 'ds') {
+      out.ds = res[i].v;
+      out.dsLiq = res[i].liq !== undefined ? res[i].liq : null;
+      if (res[i].mismatch) {
+        out.reason = 'la pool del segnale non appartiene al token';
+        return out;
+      }
+    }
+  }
+  if (out.jup === null && out.ds === null) {
+    out.reason = 'nessuna fonte ha restituito un prezzo valido (>0)';
+    return out;
+  }
+  if (ENTRY_REQUIRE_TWO_SOURCES && (out.jup === null || out.ds === null)) {
+    out.reason = 'e richiesto il prezzo di due fonti indipendenti';
+    return out;
+  }
+  if (out.jup !== null && out.ds !== null) {
+    out.divergencePct = Math.abs(out.jup / out.ds - 1) * 100;
+    if (out.divergencePct > ENTRY_MAX_SOURCE_DIVERGENCE_PCT) {
+      out.reason = 'fonti discordanti: Jupiter e DexScreener differiscono del ' + out.divergencePct.toFixed(1) + '% (> ' + ENTRY_MAX_SOURCE_DIVERGENCE_PCT + '%)';
+      return out;
+    }
+  }
+  out.price = Math.max(out.jup !== null ? out.jup : 0, out.ds !== null ? out.ds : 0);
+  out.source = out.jup !== null && out.ds !== null ? 'jupiter+dexscreener-pair' : (out.jup !== null ? 'jupiter' : 'dexscreener-pair');
+  out.at = nowMs();
+  out.ok = true;
+  return out;
 }
 
 // ============================================================================
@@ -1215,6 +1835,7 @@ async function fetchMonitorData(mints, forceLiq) {
 const CODE_INFO = {
   PRICE: 'prezzo mancante o non valido',
   QUOTE: 'quote token non ammesso',
+  POOL: 'indirizzo della pool non disponibile',
   LIQ: 'liquidita sotto la soglia di sicurezza',
   AGE: 'eta pool fuori range',
   VOL: 'volume o turnover 5m troppo bassi',
@@ -1234,7 +1855,7 @@ const CODE_INFO = {
 };
 
 function pushReject(ticker, mint, code, reason) {
-  state.recentRejects.unshift({ t: Date.now(), ticker: ticker, mint: mint, code: code, reason: String(reason).slice(0, 160) });
+  state.recentRejects.unshift({ t: nowMs(), ticker: ticker, mint: mint, code: code, reason: String(reason).slice(0, 160) });
   if (state.recentRejects.length > REJECTS_MAX) state.recentRejects.length = REJECTS_MAX;
 }
 
@@ -1288,8 +1909,13 @@ function buildFunnelText() {
   const f = state.funnel;
   const lines = [];
   lines.push('FUNNEL SCANNER (da ' + new Date(f.since).toISOString().slice(0, 16).replace('T', ' ') + ' UTC)');
-  lines.push('Valutati ' + f.evaluated + ' (token unici ' + num(f.uniqueEvaluated) + ') | senza coppia ' + f.noPair + ' | gate ok ' + f.passedGates +
-    ' | score ok ' + f.passedScore + ' | ingressi ' + f.entries);
+  // i contatori sono DISGIUNTI: controllati = con coppia (valutati) + senza coppia. Non sono un rapporto numeratore/denominatore.
+  lines.push('Controllati ' + num(f.checked) + ' = con coppia ' + f.evaluated + ' (token unici ' + num(f.uniqueEvaluated) + ', rivalutazioni ' + num(f.reevaluations) + ') + senza coppia ' + f.noPair);
+  lines.push('Gate ok ' + f.passedGates + ' | score ok ' + f.passedScore + ' | ingressi ' + f.entries + ' | mint visti ' + num(f.sightings) + ' (nuovi ' + num(f.discovered) + ')');
+  const npk = f.noPairKinds || {};
+  if (f.noPair > 0 || Object.keys(npk).length > 0) {
+    lines.push('Senza coppia: ' + joinTop(npk, 4) + ' | saltati per attesa ' + num(f.noPairSkipped));
+  }
   lines.push('Scarto principale (primo gate fallito):');
   const top = topEntries(f.reasons, 8);
   if (top.length === 0) lines.push(' nessuno scarto registrato');
@@ -1298,7 +1924,10 @@ function buildFunnelText() {
   }
   lines.push('Gate falliti anche in concorso: ' + joinTop(f.also, 8));
   lines.push('RugCheck: controlli ' + f.rugChecked + ' | pass ' + f.rugPass + ' | blocchi ' + f.rugBlock +
-    ' | pending ' + f.rugPending + ' | errori ' + f.rugError);
+    ' | pending ' + f.rugPending + ' (token unici ' + num(f.rugPendingUnique) + ', scaduti ' + num(f.rugPendingExpired) + ') | errori ' + f.rugError);
+  if (num(f.rugPending) > 0) lines.push('Pending per motivo: ' + joinTop(f.rugPendingWhy || {}, 6));
+  if (num(f.rugError) > 0) lines.push('Errori per tipo: ' + joinTop(f.rugErrKinds || {}, 5));
+  if (num(f.rugPendingResolved) > 0) lines.push('Pending risolti ' + f.rugPendingResolved + ' (attesa media ' + Math.round(num(f.rugPendingWaitMs) / Math.max(1, f.rugPendingResolved) / 1000) + 's)');
   lines.push('Motivi fatali RugCheck: ' + joinTop(f.rugReasons, 6));
   lines.push('Warning RugCheck: ' + joinTop(f.rugWarns, 6));
   const srcKeys = Object.keys(f.sources);
@@ -1307,6 +1936,15 @@ function buildFunnelText() {
     for (let k = 0; k < srcKeys.length; k++) {
       const s = f.sources[srcKeys[k]];
       lines.push(' ' + srcKeys[k] + ' ok ' + num(s.ok) + ' err ' + num(s.err) + ' 429 ' + num(s.rl) + ' attesa ' + num(s.skip) + ' ultimo ' + num(s.last) + ' nuovi ' + num(s.fresh));
+    }
+  }
+  const bs = f.bySource || {};
+  const bsKeys = Object.keys(bs);
+  if (bsKeys.length > 0) {
+    lines.push('Per sorgente (controllati / senza coppia / gate ok / score ok / rug pass / ingressi):');
+    for (let b = 0; b < bsKeys.length; b++) {
+      const x = bs[bsKeys[b]];
+      lines.push(' ' + bsKeys[b] + ' ' + num(x.checked) + ' / ' + num(x.noPair) + ' / ' + num(x.gateOk) + ' / ' + num(x.scoreOk) + ' / ' + num(x.rugPass) + ' / ' + num(x.entries));
     }
   }
   const l = f.last;
@@ -1320,6 +1958,8 @@ function buildFunnelText() {
       }
     }
   }
+  const mh = state.marketHealth || {};
+  if (mh.state && mh.state !== 'OK') lines.push('DATI DI MERCATO: ' + mh.state + (mh.reason ? ' - ' + mh.reason : ''));
   return lines.join(NL);
 }
 
@@ -1360,7 +2000,6 @@ function buildStatusText() {
 // ============================================================================
 const tgQueue = [];
 let tgSending = false;
-
 function sendTelegramMessage(text, targetChatId) {
   const chatId = targetChatId || TG_CHAT_ID;
   if (!TG_BOT_TOKEN || !chatId) return Promise.resolve();
@@ -1394,7 +2033,7 @@ async function tgSendOne(item) {
     }
     return { retry: false, wait: 0 };
   } catch (err) {
-    console.error('[TELEGRAM] Errore invio messaggio:', err.message);
+    console.error('[TELEGRAM] Errore invio messaggio:', redact(err.message));
     return { retry: false, wait: 0 };
   } finally {
     clearTimeout(timer);
@@ -1438,8 +2077,113 @@ async function dropTelegramPending() {
 let tgLastUpdateId = 0;
 let isTgPolling = false;
 
+// Autorizzazione: la chat deve essere TG_CHAT_ID e il MITTENTE deve essere autorizzato. Con TG_ALLOWED_USER_IDS vale la allowlist;
+// senza allowlist e autorizzato solo l utente proprietario di una chat PRIVATA (id utente = id chat). Nei gruppi, nessuno finche
+// non si imposta la allowlist (fail-closed): l appartenenza al gruppo non basta.
+function tgAuthorized(msg) {
+  if (!msg || !msg.chat || String(msg.chat.id) !== TG_CHAT_ID) return false;
+  const from = msg.from && msg.from.id !== undefined && msg.from.id !== null ? String(msg.from.id) : '';
+  if (!from) return false;
+  if (TG_ALLOWED_USER_IDS.length > 0) return TG_ALLOWED_USER_IDS.indexOf(from) >= 0;
+  return msg.chat.type === 'private' && from === String(msg.chat.id);
+}
+
+const tgPendingConfirm = new Map();
+const tgDeniedAt = new Map();
+
+function tgNewCode() {
+  return crypto.randomBytes(3).toString('hex').toUpperCase();
+}
+
+// Esegue UN comando Telegram gia autorizzato; ritorna il testo di risposta (o '' se nessuna risposta)
+async function handleTelegramCommand(cmd, parts, userId) {
+  const by = 'telegram:' + userId;
+  if (cmd === '/start' || cmd === '/help') {
+    return 'GEMINI BOT v' + VERSION + ' (' + INSTANCE_ID + ') [PAPER]' + NL +
+      'Comandi disponibili:' + NL +
+      '/status - Equity, performance (Win Rate, Profit Factor, Expectancy), drawdown' + NL +
+      '/funnel - Funnel scanner: quanti token scartati per ogni filtro' + NL +
+      '/posizioni - Dettaglio posizioni aperte' + NL +
+      '/gas [sol] - Saldo SOL gas (con numero: ricarica paper)' + NL +
+      '/pausa - Sospende nuovi ingressi' + NL +
+      '/riprendi - Riattiva lo scanner (non azzera il drawdown giornaliero)' + NL +
+      '/kill - KILL SWITCH: blocca subito ogni nuovo ingresso' + NL +
+      '/unkill - Disattiva il kill switch' + NL +
+      '/reset - Azzera la sessione a ' + usd(START_EQUITY) + ' (richiede conferma con codice)';
+  }
+  if (cmd === '/status') return buildStatusText();
+  if (cmd === '/funnel' || cmd === '/scarti') return buildFunnelText();
+  if (cmd === '/gas') {
+    const add = parts.length > 1 ? parseFloat(parts[1]) : 0;
+    if (add > 0 && add <= 5) gasTopup(add, 'manuale da Telegram');
+    return 'GAS (wallet SOL separato dal capitale)' + NL +
+      'Saldo: ' + num(state.gas.sol).toFixed(5) + ' SOL | Libero: ' + gasFreeSol().toFixed(5) + ' SOL' + NL +
+      'Riserva uscite: ' + num(state.gas.reservedSol).toFixed(5) + ' | Rent ATA: ' + num(state.gas.rentLockedSol).toFixed(5) + NL +
+      'Speso in fee: ' + num(state.gas.spentSol).toFixed(5) + ' SOL (di cui tip Jito ' + num(state.gas.tipsSol).toFixed(5) + ')' + NL +
+      'Ricariche: ' + state.gas.topups + ' (' + num(state.gas.topupSol).toFixed(4) + ' SOL) | SOL/USD: ' + getSolUsd().toFixed(2);
+  }
+  if (cmd === '/posizioni') {
+    if (state.openPositions.length === 0) return 'Nessuna posizione aperta al momento.';
+    const now = nowMs();
+    const lines = state.openPositions.map(function (p) {
+      const flags = (isPriceStale(p, now) ? ' [PREZZO NON AGGIORNATO]' : '') + (p.sellState === 'UNSELLABLE' ? ' [NON LIQUIDABILE]' : '');
+      return '- ' + p.ticker + ' (' + num(p.mult).toFixed(2) + 'x, picco ' + num(p.peakMult).toFixed(2) + 'x): ' +
+        susd(p.pnlUsd) + ' (' + num(p.pnlPct).toFixed(1) + '%), residuo ' + num(p.remainingPct).toFixed(1) + '%' + flags;
+    });
+    return 'POSIZIONI APERTE:' + NL + lines.join(NL);
+  }
+  if (cmd === '/pausa') {
+    setPause('MANUAL', 'Pausa manuale da Telegram');
+    addLog('SYSTEM ' + state.pauseReason);
+    saveState();
+    return 'Bot messo in PAUSA. Le posizioni aperte restano comunque monitorate.';
+  }
+  if (cmd === '/riprendi') {
+    const r = resumeBot(by);
+    if (r.ok) addLog('SYSTEM Scanner riattivato da ' + by);
+    return r.message;
+  }
+  if (cmd === '/kill') {
+    state.killSwitch = true;
+    setPause('KILL', 'KILL SWITCH attivato da ' + by);
+    addLog('SYSTEM ' + state.pauseReason);
+    auditLog('kill-switch-on', { by: by });
+    saveState();
+    return 'KILL SWITCH ATTIVO: nessun nuovo ingresso. Le posizioni aperte restano monitorate e le uscite continuano. /unkill per disattivarlo.';
+  }
+  if (cmd === '/unkill') {
+    if (KILL_SWITCH_ENV) return 'Il kill switch e imposto dalla variabile KILL_SWITCH: rimuovila e riavvia il servizio.';
+    state.killSwitch = false;
+    setPause('MANUAL', 'Kill switch disattivato da ' + by + ': riprendi con /riprendi');
+    auditLog('kill-switch-off', { by: by });
+    saveState();
+    return 'Kill switch disattivato. Il bot resta in pausa: usa /riprendi per riattivare lo scanner.';
+  }
+  if (cmd === '/reset') {
+    // comando DISTRUTTIVO: conferma in due passi con codice monouso legato all utente, valido 60 secondi
+    const now = nowMs();
+    const sub = parts.length > 1 ? parts[1].toLowerCase() : '';
+    if (sub === 'conferma' && parts.length > 2) {
+      const pend = tgPendingConfirm.get(userId);
+      tgPendingConfirm.delete(userId);
+      if (!pend || pend.expires < now || pend.code !== String(parts[2]).toUpperCase()) {
+        auditLog('reset-refused', { by: by, why: 'codice non valido o scaduto' });
+        return 'Codice non valido o scaduto. Invia di nuovo /reset per ottenerne uno nuovo.';
+      }
+      resetSession('Telegram (' + by + ')');
+      lastResetAt = now;
+      return 'Sessione azzerata! Nuova equity iniziale: ' + usd(START_EQUITY);
+    }
+    const code = tgNewCode();
+    tgPendingConfirm.set(userId, { code: code, expires: now + TG_CONFIRM_TTL_MS });
+    return 'ATTENZIONE: /reset azzera sessione, posizioni, storico e statistiche.' + NL +
+      'Per confermare entro 60 secondi invia: /reset conferma ' + code;
+  }
+  return '';
+}
+
 async function pollTelegramCommands() {
-  if (!TG_BOT_TOKEN || !TG_CHAT_ID || isTgPolling || shuttingDown) return;
+  if (!TG_BOT_TOKEN || !TG_CHAT_ID || isTgPolling || shuttingDown || instanceStandby) return;
   isTgPolling = true;
   try {
     const url = 'https://api.telegram.org/bot' + TG_BOT_TOKEN + '/getUpdates?offset=' + (tgLastUpdateId + 1) + '&timeout=20';
@@ -1449,78 +2193,34 @@ async function pollTelegramCommands() {
     for (let i = 0; i < data.result.length; i++) {
       const upd = data.result[i];
       if (upd.update_id > tgLastUpdateId) tgLastUpdateId = upd.update_id;
-      const msg = upd.message || upd.edited_message;
-      if (!msg || !msg.text || !msg.chat) continue;
+      // si ignorano i messaggi MODIFICATI (un comando editato non deve rieseguirsi) e quelli vecchi (arrivati dopo un fermo)
+      const msg = upd.message;
+      if (!msg || typeof msg.text !== 'string' || !msg.chat) continue;
+      if (num(msg.date) > 0 && nowMs() / 1000 - num(msg.date) > 120) continue;
+      if (String(msg.chat.id) !== TG_CHAT_ID) continue;
 
-      const senderId = String(msg.chat.id);
-      if (senderId !== TG_CHAT_ID) continue;
-
-      const parts = msg.text.trim().split(' ');
+      const parts = msg.text.trim().split(' ').filter(function (p) { return p.length > 0; });
+      if (parts.length === 0 || parts[0].charAt(0) !== '/') continue;
       const cmd = parts[0].toLowerCase().split('@')[0];
+      const chatId = String(msg.chat.id);
 
-      if (cmd === '/start' || cmd === '/help') {
-        await sendTelegramMessage(
-          'GEMINI BOT v' + VERSION + ' (' + INSTANCE_ID + ') [PAPER]' + NL +
-          'Comandi disponibili:' + NL +
-          '/status - Equity, performance (Win Rate, Profit Factor, Expectancy), drawdown' + NL +
-          '/funnel - Funnel scanner: quanti token scartati per ogni filtro' + NL +
-          '/posizioni - Dettaglio posizioni aperte' + NL +
-          '/gas [sol] - Saldo SOL gas (con numero: ricarica paper)' + NL +
-          '/pausa - Sospende nuovi ingressi' + NL +
-          '/riprendi - Riattiva lo scanner' + NL +
-          '/reset - Azzera la sessione a ' + usd(START_EQUITY),
-          senderId
-        );
-      } else if (cmd === '/status') {
-        await sendTelegramMessage(buildStatusText(), senderId);
-      } else if (cmd === '/funnel' || cmd === '/scarti') {
-        await sendTelegramMessage(buildFunnelText(), senderId);
-      } else if (cmd === '/gas') {
-        const add = parts.length > 1 ? parseFloat(parts[1]) : 0;
-        if (add > 0 && add <= 5) gasTopup(add, 'manuale da Telegram');
-        await sendTelegramMessage(
-          'GAS (wallet SOL separato dal capitale)' + NL +
-          'Saldo: ' + num(state.gas.sol).toFixed(5) + ' SOL | Libero: ' + gasFreeSol().toFixed(5) + ' SOL' + NL +
-          'Riserva uscite: ' + num(state.gas.reservedSol).toFixed(5) + ' | Rent ATA: ' + num(state.gas.rentLockedSol).toFixed(5) + NL +
-          'Speso in fee: ' + num(state.gas.spentSol).toFixed(5) + ' SOL (di cui tip Jito ' + num(state.gas.tipsSol).toFixed(5) + ')' + NL +
-          'Ricariche: ' + state.gas.topups + ' (' + num(state.gas.topupSol).toFixed(4) + ' SOL) | SOL/USD: ' + getSolUsd().toFixed(2),
-          senderId
-        );
-      } else if (cmd === '/posizioni') {
-        if (state.openPositions.length === 0) {
-          await sendTelegramMessage('Nessuna posizione aperta al momento.', senderId);
-        } else {
-          const lines = state.openPositions.map(function (p) {
-            return '- ' + p.ticker + ' (' + num(p.mult).toFixed(2) + 'x, picco ' + num(p.peakMult).toFixed(2) + 'x): ' +
-              susd(p.pnlUsd) + ' (' + num(p.pnlPct).toFixed(1) + '%), residuo ' + num(p.remainingPct).toFixed(1) + '%';
-          });
-          await sendTelegramMessage('POSIZIONI APERTE:' + NL + lines.join(NL), senderId);
+      if (!tgAuthorized(msg)) {
+        // mittente non autorizzato (es. altro membro di un gruppo): nessun comando, al massimo un avviso ogni ora
+        const uid = msg.from && msg.from.id !== undefined ? String(msg.from.id) : 'sconosciuto';
+        const nowTs = nowMs();
+        if (nowTs - num(tgDeniedAt.get(uid)) > 3600000) {
+          tgDeniedAt.set(uid, nowTs);
+          auditLog('telegram-denied', { user: uid, cmd: cmd });
+          addLog('SYSTEM Comando Telegram ' + cmd + ' RIFIUTATO: utente ' + uid + ' non autorizzato');
+          await sendTelegramMessage('Non autorizzato.' + (chatId.charAt(0) === '-' && TG_ALLOWED_USER_IDS.length === 0 ? NL + 'In un gruppo imposta TG_ALLOWED_USER_IDS con gli id utente autorizzati.' : ''), chatId);
         }
-      } else if (cmd === '/pausa') {
-        state.status = 'PAUSED';
-        state.pauseReason = 'Pausa manuale da Telegram';
-        addLog('SYSTEM ' + state.pauseReason);
-        saveState();
-        await sendTelegramMessage('Bot messo in PAUSA. Le posizioni aperte restano comunque monitorate.', senderId);
-      } else if (cmd === '/riprendi') {
-        if (state.hardHalt) {
-          await sendTelegramMessage('HARD FLOOR attivo: riavvio bloccato (' + state.pauseReason + '). Usa /reset per ripartire.', senderId);
-        } else {
-          state.status = 'ACTIVE';
-          state.pauseReason = '';
-          state.dayStartEquity = calcTotalEquity();
-          state.dayStartAt = Date.now();
-          addLog('SYSTEM Scanner riattivato da Telegram (baseline giornaliera ' + usd(state.dayStartEquity) + ')');
-          saveState();
-          await sendTelegramMessage('Bot RIATTIVATO. Baseline giornaliera: ' + usd(state.dayStartEquity) + '. Scansione ripresa.', senderId);
-        }
-      } else if (cmd === '/reset') {
-        resetSession('Telegram');
-        await sendTelegramMessage('Sessione azzerata! Nuova equity iniziale: ' + usd(START_EQUITY), senderId);
+        continue;
       }
+      const reply = await handleTelegramCommand(cmd, parts, String(msg.from.id));
+      if (reply) await sendTelegramMessage(reply, chatId);
     }
   } catch (err) {
-    if (err.code !== 'COOLDOWN') console.error('[TELEGRAM] Errore polling comandi:', err.message);
+    if (err.code !== 'COOLDOWN') console.error('[TELEGRAM] Errore polling comandi:', redact(err.message));
   } finally {
     isTgPolling = false;
   }
@@ -1528,13 +2228,23 @@ async function pollTelegramCommands() {
 
 function resetSession(source) {
   const keepBans = state.mintCooldowns || {};
+  const oldSid = state.sessionId;
   state = createInitialState();
   state.mintCooldowns = keepBans;
   rugCache.clear();
   lastReasons.clear();
   rescanGap.clear();
+  noPairAttempts.clear();
+  scoreAudit.length = 0;
   posRt.clear();
+  // il kill switch impostato da variabile d ambiente sopravvive al reset
+  if (KILL_SWITCH_ENV) {
+    state.killSwitch = true;
+    setPause('KILL', 'KILL SWITCH attivo (variabile KILL_SWITCH)');
+  }
   addLog('SYSTEM Sessione resettata da ' + source);
+  // le operazioni asincrone della vecchia sessione si riconoscono dal sessionId e non toccano piu lo stato (vedi sessionChanged)
+  auditLog('reset', { source: source, oldSession: oldSid, newSession: state.sessionId });
   saveState();
 }
 
@@ -1552,16 +2262,16 @@ function isMintBanned(mint, now) {
 }
 
 // Ban dopo la chiusura completa: 3h per STOP LOSS / RUG, 2h per TP, TRAILING e TIME STOP (anti-reentry)
-function setMintCooldown(mint, reason) {
+function setMintCooldown(mint, reason, forcedMs) {
   const r = String(reason);
-  const ms = (r.indexOf('STOP LOSS') === 0 || r.indexOf('RUG') === 0) ? COOLDOWN_LOSS_MS : COOLDOWN_WIN_MS;
+  const ms = forcedMs !== undefined ? forcedMs : ((r.indexOf('STOP LOSS') === 0 || r.indexOf('RUG') === 0) ? COOLDOWN_LOSS_MS : COOLDOWN_WIN_MS);
   if (!state.mintCooldowns) state.mintCooldowns = {};
-  state.mintCooldowns[mint] = Math.max(num(state.mintCooldowns[mint]), Date.now() + ms);
+  state.mintCooldowns[mint] = Math.max(num(state.mintCooldowns[mint]), nowMs() + ms);
 }
 
 // Elimina da seenMints i token piu vecchi di 12 ore (e limita la dimensione massima)
 function cleanupSeenMints() {
-  const cutoff = Date.now() - SEEN_MAX_AGE_MS;
+  const cutoff = nowMs() - SEEN_MAX_AGE_MS;
   const keys = Object.keys(state.seenMints);
   for (let i = 0; i < keys.length; i++) {
     if (num(state.seenMints[keys[i]]) < cutoff) delete state.seenMints[keys[i]];
@@ -1572,7 +2282,7 @@ function cleanupSeenMints() {
     for (let j = 0; j < left.length - SEEN_MAX_ENTRIES; j++) delete state.seenMints[left[j]];
   }
   // ban scaduti
-  const cdNow = Date.now();
+  const cdNow = nowMs();
   if (!state.mintCooldowns) state.mintCooldowns = {};
   const cdKeys = Object.keys(state.mintCooldowns);
   for (let c = 0; c < cdKeys.length; c++) {
@@ -1639,7 +2349,16 @@ function parseJupTokens(list) {
     if (!isMint(it.id) || QUOTE_OK[it.id]) continue;
     const liq = num(it.liquidity);
     if (liq > 0 && liq < MIN_LIQ_USD * 0.5) continue;
-    out.push({ mint: it.id, hint: null });
+    const extra = { jupLiq: liq };
+    // statistiche 5m di Jupiter (volumi USD di acquisto/vendita, trader): usate SOLO come penalita (vedi scorePair)
+    const st = it.stats5m && typeof it.stats5m === 'object' ? it.stats5m : null;
+    if (st) {
+      extra.jupStats = {
+        buyVolume: numOrNull(st.buyVolume), sellVolume: numOrNull(st.sellVolume), numBuys: numOrNull(st.numBuys), numSells: numOrNull(st.numSells),
+        numTraders: numOrNull(st.numTraders), numOrganicBuyers: numOrNull(st.numOrganicBuyers), numNetBuyers: numOrNull(st.numNetBuyers), at: nowMs()
+      };
+    }
+    out.push({ mint: it.id, hint: null, extra: extra });
   }
   return out;
 }
@@ -1658,27 +2377,67 @@ function parseGtPools(data) {
     const tx = attrs.transactions && attrs.transactions.m5 ? attrs.transactions.m5 : null;
     let hint = null;
     if (tx && (num(tx.buyers) > 0 || num(tx.sellers) > 0)) {
-      hint = { buyers: num(tx.buyers), sellers: num(tx.sellers), buys: num(tx.buys), sells: num(tx.sells), src: 'gt-list', at: Date.now() };
+      hint = { buyers: num(tx.buyers), sellers: num(tx.sellers), buys: num(tx.buys), sells: num(tx.sells), src: 'gt-list', at: nowMs() };
     }
-    out.push({ mint: addr, hint: hint });
+    // GeckoTerminal conosce gia questa pool: indizio che DexScreener potrebbe indicizzarla a breve
+    const poolAddr = typeof attrs.address === 'string' ? attrs.address : '';
+    out.push({ mint: addr, hint: hint, extra: poolAddr ? { gtPool: poolAddr, gtPoolAt: nowMs() } : null });
   }
   return out;
 }
 
 function funnelSource(key) {
   const s = state.funnel.sources;
-  if (!s[key]) s[key] = { calls: 0, ok: 0, err: 0, rl: 0, last: 0, fresh: 0 };
+  if (!s[key]) s[key] = { calls: 0, ok: 0, err: 0, rl: 0, last: 0, fresh: 0, mints: 0, skip: 0 };
   return s[key];
+}
+
+// Contatore di stadio del funnel PER SORGENTE DI DISCOVERY (un mint visto da piu sorgenti conta per ognuna)
+function stageBySource(mint, stage) {
+  const e = discoveryPool.get(mint);
+  const keys = e && e.sources ? Object.keys(e.sources) : ['(non tracciata)'];
+  const bs = state.funnel.bySource;
+  for (let i = 0; i < keys.length; i++) {
+    if (!bs[keys[i]]) bs[keys[i]] = { checked: 0, noPair: 0, evaluated: 0, gateOk: 0, scoreOk: 0, rugPass: 0, entries: 0 };
+    bs[keys[i]][stage] = num(bs[keys[i]][stage]) + 1;
+  }
+}
+
+// Perche un mint non ha una coppia su DexScreener (non si presume: si classifica con gli indizi disponibili)
+//  EXPECTED_POOL = un altra fonte (GeckoTerminal/Jupiter) dice che una pool esiste: DexScreener non l ha ancora indicizzata
+//  PRE_MIGRATION = mint pump.fun senza pool: probabilmente ancora sulla bonding curve
+//  UNKNOWN       = nessun indizio
+function classifyNoPair(mint, entry) {
+  const ex = entry && entry.extra ? entry.extra : {};
+  const src = entry && entry.sources ? entry.sources : {};
+  if (ex.gtPool || src['gt-new'] || src['gt-trending']) return 'EXPECTED_POOL';
+  if (num(ex.jupLiq) > 0) return 'EXPECTED_POOL';
+  if (String(mint).slice(-4) === 'pump') return 'PRE_MIGRATION';
+  return 'UNKNOWN';
+}
+const noPairAttempts = new Map();
+// Feed di mercato INIETTABILE (backtest/replay e test): null = rete reale. Deve esporre monitorData(mints, forceLiq, pairsByMint)
+// e entryPrice(candidate) con gli stessi formati di fetchMonitorData e freshEntryPrice.
+let marketFeed = null;
+function setMarketFeed(f) {
+  marketFeed = f && typeof f === 'object' ? f : null;
+}
+// ultime valutazioni arrivate al punteggio (anche scartate): spiegazione leggibile del perche di ogni decisione
+const scoreAudit = [];
+function pushScoreAudit(rec) {
+  scoreAudit.unshift(rec);
+  if (scoreAudit.length > 30) scoreAudit.length = 30;
 }
 
 // Ritorna { mints: [mint ordinati per priorita], note }. Non lancia errori: le sorgenti in errore sono
 // contate in telemetria e il pool gia raccolto resta utilizzabile.
 async function discoverMints() {
   discoveryNote = '';
-  const now = Date.now();
+  const now = nowMs();
   const due = DISCOVERY_SOURCES.filter(function (s) {
-    if (!discoverySrc[s.key]) discoverySrc[s.key] = { lastTry: 0 };
-    return now - discoverySrc[s.key].lastTry >= s.every;
+    if (!discoverySrc[s.key]) discoverySrc[s.key] = { lastTry: 0, mult: 1 };
+    // cadenza adattiva: dopo un 429 la sorgente rallenta (fino a x4) e recupera gradualmente a ogni risposta valida
+    return now - discoverySrc[s.key].lastTry >= s.every * (discoverySrc[s.key].mult || 1);
   });
   let limited = 0;
   let okCount = 0;
@@ -1699,6 +2458,7 @@ async function discoverMints() {
         const err = results[i].reason;
         if (isRateLimited(err)) {
           limited++;
+          if (!(err && err.code === 'COOLDOWN')) discoverySrc[src.key].mult = Math.min(4, (discoverySrc[src.key].mult || 1) * 2);
           // attesa di cooldown (nessuna chiamata partita) separata dai 429 realmente ricevuti
           if (err && err.code === 'COOLDOWN') fs0.skip = num(fs0.skip) + 1;
           else fs0.rl++;
@@ -1710,11 +2470,14 @@ async function discoverMints() {
       }
       okCount++;
       fs0.ok++;
+      discoverySrc[src.key].mult = Math.max(1, (discoverySrc[src.key].mult || 1) - 1);
       let items;
       if (src.kind === 'gt') items = parseGtPools(results[i].value);
       else if (src.kind === 'jup') items = parseJupTokens(results[i].value);
       else items = parseDsList(results[i].value);
       fs0.last = items.length;
+      fs0.mints = num(fs0.mints) + items.length;
+      state.funnel.sightings = num(state.funnel.sightings) + items.length;
       let fresh = 0;
       for (let k = 0; k < items.length; k++) {
         const it = items[k];
@@ -1727,6 +2490,15 @@ async function discoverMints() {
         e.sources[src.key] = 1;
         e.lastSeen = now;
         if (it.hint) e.hint = it.hint;
+        if (it.extra) {
+          const hadPool = !!(e.extra && e.extra.gtPool);
+          e.extra = Object.assign(e.extra || {}, it.extra);
+          // appare per la prima volta una pool nota: rivalutazione intelligente (si azzerano attese e conteggi senza coppia)
+          if (it.extra.gtPool && !hadPool) {
+            noPairAttempts.delete(it.mint);
+            rescanGap.delete(it.mint);
+          }
+        }
       }
       fs0.fresh = fresh;
       newTotal += fresh;
@@ -1758,6 +2530,20 @@ async function discoverMints() {
 // ---------------------------------------------------------------------------
 // METRICHE, HARD GATES E PUNTEGGIO
 // ---------------------------------------------------------------------------
+// Tipo di pool dedotto da dexId ed etichette di DexScreener. CPMM = prodotto costante; CLMM/DLMM = liquidita concentrata
+// (la liquidita dichiarata sovrastima la profondita eseguibile); UNKNOWN = non classificabile. Stima dichiarata, non verificata on-chain.
+function classifyPoolKind(p) {
+  const dex = String((p && p.dexId) || '').toLowerCase();
+  const labels = Array.isArray(p && p.labels) ? p.labels.map(function (l) { return String(l).toLowerCase(); }) : [];
+  if (labels.indexOf('clmm') >= 0 || labels.indexOf('wp') >= 0 || labels.indexOf('whirlpool') >= 0) return 'CLMM';
+  if (labels.indexOf('dlmm') >= 0) return 'DLMM';
+  if (labels.indexOf('cpmm') >= 0) return 'CPMM';
+  if (dex === 'pumpswap') return 'CPMM';
+  if (dex === 'raydium' && labels.length === 0) return 'CPMM';
+  if (dex === 'orca') return 'CLMM';
+  return 'UNKNOWN';
+}
+
 function pairMetrics(p, now) {
   const tx = (p.txns && p.txns.m5) ? p.txns.m5 : {};
   const buys = num(tx.buys);
@@ -1771,7 +2557,7 @@ function pairMetrics(p, now) {
   const fdv = num(p.fdv) || num(p.marketCap);
 
   // ACCELERAZIONE: volume 5m contro la media 5m dei blocchi PRECEDENTI (esclude il 5m corrente) su una
-  // finestra effettiva = min(1h, eta pool). Per pool sotto i 10 minuti non e misurabile (null = neutra).
+  // finestra effettiva = min(1h, eta pool). Per pool sotto i 10 minuti non e misurabile (null = sconosciuta).
   let accel = null;
   if (ageMin >= 10 && vol1h >= vol5m) {
     const windows = Math.min(12, ageMin / 5);
@@ -1795,7 +2581,11 @@ function pairMetrics(p, now) {
     fdvLiq: liqUsd > 0 && fdv > 0 ? fdv / liqUsd : 0,
     turnover: liqUsd > 0 ? vol5m / liqUsd : 0,
     avgTxUsd: totalTx > 0 ? vol5m / totalTx : 0,
-    accel: accel
+    accel: accel,
+    quoteMint: pairQuoteMint(p),
+    poolKind: classifyPoolKind(p),
+    dexId: String(p.dexId || ''),
+    pairAddress: typeof p.pairAddress === 'string' ? p.pairAddress : ''
   };
 }
 
@@ -1823,9 +2613,15 @@ function ageShape(a) {
 // liquidita 15, momentum 5m 10, turnover 8, FDV/liq 8, flusso tx 8, eta 6.
 // Penalita: overheating 1h, wash, wallet unici bassi e OVERBUY (buy ratio > 85%, spesso wash o bundle
 // prima di un dump: da 0 a -10). Il buy ratio e premiato nella fascia sana 58%-78%.
-function scorePair(m, hint) {
+// Punteggio 0-100. Ogni componente ha un peso massimo; un dato SCONOSCIUTO non vale mai punti pieni (accelerazione: credito
+// parziale ACCEL_UNKNOWN_CREDIT, dichiarato). I dati USD di Jupiter (flusso netto, buyer organici) agiscono SOLO come penalita.
+// Famiglie correlate (volume: acc+turn+flow) hanno un tetto opzionale (SCORE_VOLUME_FAMILY_CAP, default disattivato).
+// Il risultato include reliability (peso dei componenti con dato misurato) e una spiegazione leggibile.
+function scorePair(m, hint, extra) {
+  const ex = extra || {};
   const parts = {};
-  parts.acc = 25 * (m.accel === null ? 0.35 : ramp(m.accel, 1.0, 3.0));
+  const accKnown = m.accel !== null;
+  parts.acc = 25 * (accKnown ? ramp(m.accel, 1.0, 3.0) : ACCEL_UNKNOWN_CREDIT);
   parts.buy = 20 * ramp(m.buyRatio, BUY_HEALTHY_LO_PCT, BUY_HEALTHY_HI_PCT);
   parts.mom = 10 * momShape(m.ch5);
   parts.liq = 15 * ramp(Math.log(Math.max(m.liqUsd, 1) / MIN_LIQ_USD) / Math.log(8), 0, 1);
@@ -1836,12 +2632,42 @@ function scorePair(m, hint) {
   parts.heat = -Math.min(15, Math.max(0, m.ch1h - 120) / 10);
   parts.wash = -Math.min(10, Math.max(0, m.avgTxUsd / Math.max(m.liqUsd, 1) - 0.03) / 0.012);
   parts.makers = 0;
+  let walletsVerified = false;
   if (hint && m.buys > 0) {
+    walletsVerified = true;
     const uniq = hint.buyers / Math.max(1, m.buys);
     if (uniq < 0.5) parts.makers = -Math.min(10, (0.5 - uniq) * 40);
   }
   // overbuy: penalita separata sopra BUY_OVERBUY_START_PCT, piena a START + SPAN (default 85% -> 95%)
   parts.overbuy = -BUY_OVERBUY_MAX_PEN * ramp(m.buyRatio, BUY_OVERBUY_START_PCT, BUY_OVERBUY_START_PCT + BUY_OVERBUY_SPAN_PCT);
+  // flusso in USD (Jupiter, dato fresco): solo penalita, mai bonus (il significato dei campi non e verificato su dati storici)
+  parts.netflow = 0;
+  parts.organic = 0;
+  let usdFlowVerified = false;
+  const js = USE_JUP_STATS ? ex.jup : null;
+  if (js && nowMs() - num(js.at) <= JUP_STATS_MAX_AGE_MS) {
+    const bv = numOrNull(js.buyVolume);
+    const sv = numOrNull(js.sellVolume);
+    if (bv !== null && sv !== null && bv + sv > 0) {
+      usdFlowVerified = true;
+      const np = (bv - sv) / (bv + sv) * 100;
+      if (np < 0) parts.netflow = -Math.min(10, -np / 4);
+    }
+    const ob = numOrNull(js.numOrganicBuyers);
+    const nb = numOrNull(js.numBuys);
+    if (ob !== null && nb !== null && nb >= 20 && ob / nb < 0.3) parts.organic = -Math.min(8, (0.3 - ob / nb) * 30);
+  }
+  let capNote = '';
+  if (SCORE_VOLUME_FAMILY_CAP > 0) {
+    const fam = parts.acc + parts.turn + parts.flow;
+    if (fam > SCORE_VOLUME_FAMILY_CAP) {
+      const k = SCORE_VOLUME_FAMILY_CAP / fam;
+      parts.acc *= k;
+      parts.turn *= k;
+      parts.flow *= k;
+      capNote = 'tetto famiglia volume ' + SCORE_VOLUME_FAMILY_CAP;
+    }
+  }
   let total = 0;
   const keys = Object.keys(parts);
   for (let i = 0; i < keys.length; i++) total += parts[keys[i]];
@@ -1849,14 +2675,56 @@ function scorePair(m, hint) {
   const text = 'acc ' + parts.acc.toFixed(0) + ' buy ' + parts.buy.toFixed(0) + ' mom ' + parts.mom.toFixed(0) +
     ' liq ' + parts.liq.toFixed(0) + ' turn ' + parts.turn.toFixed(0) + ' fdv ' + parts.fdv.toFixed(0) +
     ' flow ' + parts.flow.toFixed(0) + ' eta ' + parts.age.toFixed(0) +
-    ' pen ' + (parts.heat + parts.wash + parts.makers + parts.overbuy).toFixed(0);
-  return { score: total, parts: parts, text: text };
+    ' pen ' + (parts.heat + parts.wash + parts.makers + parts.overbuy + parts.netflow + parts.organic).toFixed(0);
+  const reliability = (100 - (accKnown ? 0 : 25)) / 100;
+  return {
+    score: total, parts: parts, text: text, reliability: reliability, walletsVerified: walletsVerified, usdFlowVerified: usdFlowVerified,
+    explain: explainScore(parts, { accKnown: accKnown, walletsVerified: walletsVerified, usdFlowVerified: usdFlowVerified, reliability: reliability, capNote: capNote, total: total })
+  };
+}
+
+// Spiegazione leggibile del punteggio: componenti positivi, penalita e qualita dei dati
+function explainScore(parts, meta) {
+  const defs = [
+    ['acc', 'accelerazione del volume', 25, 'volume'], ['buy', 'pressione di acquisto', 20, 'pressione'], ['mom', 'momentum 5m', 10, 'prezzo'],
+    ['liq', 'liquidita', 15, 'liquidita'], ['turn', 'turnover', 8, 'volume'], ['fdv', 'FDV/liquidita', 8, 'valutazione'],
+    ['flow', 'flusso di transazioni', 8, 'volume'], ['age', 'eta della pool', 6, 'qualita']
+  ];
+  const pens = [
+    ['heat', 'surriscaldamento (rialzo 1h)'], ['wash', 'size media per tx (wash)'], ['makers', 'wallet unici scarsi'],
+    ['overbuy', 'acquisti troppo unilaterali'], ['netflow', 'flusso netto USD negativo'], ['organic', 'pochi acquirenti organici']
+  ];
+  const rows = [];
+  const pos = [];
+  const neg = [];
+  for (let i = 0; i < defs.length; i++) {
+    const v = parts[defs[i][0]];
+    rows.push({ k: defs[i][0], label: defs[i][1], pts: round(v, 1), max: defs[i][2], family: defs[i][3], known: defs[i][0] === 'acc' ? meta.accKnown : true });
+    if (v >= 0.6 * defs[i][2]) pos.push(defs[i][1] + ' ' + v.toFixed(0) + '/' + defs[i][2]);
+    else if (v < 0.25 * defs[i][2]) neg.push(defs[i][1] + ' bassa (' + v.toFixed(0) + '/' + defs[i][2] + ')');
+  }
+  for (let j = 0; j < pens.length; j++) {
+    const pv = parts[pens[j][0]];
+    if (pv < -0.4) {
+      rows.push({ k: pens[j][0], label: pens[j][1], pts: round(pv, 1), max: 0, family: 'penalita', known: true });
+      neg.push(pens[j][1] + ' ' + pv.toFixed(0));
+    }
+  }
+  const data = [];
+  if (!meta.accKnown) data.push('accelerazione n/d (pool < 10 min): credito parziale ' + Math.round(ACCEL_UNKNOWN_CREDIT * 100) + '%');
+  if (!meta.walletsVerified) data.push('wallet unici NON verificati');
+  if (!meta.usdFlowVerified) data.push('flusso USD non disponibile');
+  if (meta.capNote) data.push(meta.capNote);
+  return {
+    total: round(meta.total, 1), reliability: meta.reliability, rows: rows, positives: pos, negatives: neg, dataNotes: data,
+    summary: '+ ' + (pos.join(', ') || 'nessuno') + ' | - ' + (neg.join(', ') || 'nessuna') + ' | dati: ' + (data.join('; ') || 'completi')
+  };
 }
 
 // Valuta una coppia DexScreener. TUTTI i gate vengono verificati (non si ferma al primo) cosi la
 // telemetria sa quali filtri sono davvero limitanti; il motivo primario e il primo gate fallito.
 // Ritorna { ok, gatesPassed, code, reason, all, ticker, score, retryMs, cand }.
-function evaluatePair(mint, p, now, hint) {
+function evaluatePair(mint, p, now, hint, extra) {
   const ticker = String((p.baseToken && p.baseToken.symbol) || 'UNKNOWN').slice(0, 20);
   const m = pairMetrics(p, now);
   const fails = [];
@@ -1872,6 +2740,10 @@ function evaluatePair(mint, p, now, hint) {
   }
 
   // --- HARD GATES DI SICUREZZA (inderogabili) ---
+  // identita della pool: senza indirizzo non si puo ne monitorare la stessa pool ne verificarla (RugCheck, DexScreener)
+  if (!m.pairAddress) {
+    fail('POOL', 'indirizzo della pool non disponibile', 300000);
+  }
   const quoteAddr = p.quoteToken && p.quoteToken.address ? String(p.quoteToken.address) : '';
   if (!QUOTE_OK[quoteAddr]) {
     fail('QUOTE', 'quote token non ammesso (' + String((p.quoteToken && p.quoteToken.symbol) || '?') + ')', 600000);
@@ -1938,6 +2810,10 @@ function evaluatePair(mint, p, now, hint) {
     fail('VEL', 'volume 5m in calo: ' + m.accel.toFixed(2) + 'x la base (< ' + MIN_VOL_ACCEL_HARD + 'x)');
   }
 
+  // token lontano dall ingresso (molti gate falliti insieme): inutile rivalutarlo ogni minuto
+  if (fails.length >= 4) retryMs = Math.max(retryMs, 300000);
+  else if (fails.length >= 3) retryMs = Math.max(retryMs, 180000);
+
   if (fails.length > 0) {
     return {
       ok: false,
@@ -1952,7 +2828,10 @@ function evaluatePair(mint, p, now, hint) {
   }
 
   // --- PUNTEGGIO ---
-  const sc = scorePair(m, hint);
+  const sc = scorePair(m, hint, extra);
+  if (REQUIRE_WALLET_DATA && !sc.walletsVerified) {
+    return { ok: false, gatesPassed: true, code: 'WASH', reason: 'wallet unici non verificati (REQUIRE_WALLET_DATA attivo)', all: ['WASH'], ticker: ticker, score: sc.score, retryMs: 120000, explain: sc.explain };
+  }
   if (sc.score < MIN_ENTRY_SCORE) {
     return {
       ok: false,
@@ -1962,7 +2841,8 @@ function evaluatePair(mint, p, now, hint) {
       all: ['SCORE'],
       ticker: ticker,
       score: sc.score,
-      retryMs: RESCAN_AFTER_MS
+      retryMs: RESCAN_AFTER_MS,
+      explain: sc.explain
     };
   }
   return {
@@ -1989,7 +2869,16 @@ function evaluatePair(mint, p, now, hint) {
       tx5m: m.totalTx,
       score: sc.score,
       scoreText: sc.text,
-      makers: hint || null
+      makers: hint || null,
+      // identita della pool e qualita del segnale (v3.2.0)
+      quoteMint: m.quoteMint,
+      poolKind: m.poolKind,
+      dexId: m.dexId,
+      signalAt: now,
+      reliability: sc.reliability,
+      walletsVerified: sc.walletsVerified,
+      usdFlowVerified: sc.usdFlowVerified,
+      explain: sc.explain
     }
   };
 }
@@ -1998,7 +2887,16 @@ function evaluatePair(mint, p, now, hint) {
 function recordEvaluation(mint, ev, scan, isRecheck) {
   const f = state.funnel;
   rescanGap.set(mint, ev.retryMs || RESCAN_AFTER_MS);
-if (ev.gatesPassed && !isRecheck) f.passedGates++;
+  if (ev.gatesPassed && !isRecheck) {
+    f.passedGates++;
+    stageBySource(mint, 'gateOk');
+  }
+  const explain = ev.explain || (ev.cand && ev.cand.explain) || null;
+  if (explain) {
+    const sc = ev.ok && ev.cand ? ev.cand.score : ev.score;
+    const tk = ev.ok && ev.cand ? ev.cand.ticker : ev.ticker;
+    pushScoreAudit({ at: nowMs(), ticker: tk, mint: mint, score: round(num(sc), 1), ok: !!ev.ok, code: ev.ok ? '' : ev.code, reason: ev.ok ? '' : ev.reason, explain: explain });
+  }
   if (ev.ok) {
     lastReasons.delete(mint);
     return;
@@ -2024,26 +2922,32 @@ if (ev.gatesPassed && !isRecheck) f.passedGates++;
 }
 
 async function runScannerAgent() {
+  const sid = state.sessionId;
   state.stats.cycles++;
   cleanupSeenMints();
   const f = state.funnel;
   const cycle = state.stats.cycles;
-  const scan = { at: Date.now(), found: 0, fresh: 0, evaluated: 0, noPair: 0, candidates: [], bestScore: 0, reasons: {}, near: [], nearLogged: 0, note: '' };
+  const scan = { at: nowMs(), found: 0, fresh: 0, evaluated: 0, noPair: 0, candidates: [], bestScore: 0, reasons: {}, near: [], nearLogged: 0, note: '' };
   state.agents.scanner = 'Ciclo #' + cycle + ' - Discovery multi-fonte...';
   try {
     const disc = await discoverMints();
+    if (sessionChanged(sid)) return scan;
     scan.found = disc.mints.length;
     if (disc.mints.length === 0) {
       scan.note = disc.note || 'nessun mint scoperto';
       state.agents.scanner = disc.note ? disc.note : 'Ciclo #' + cycle + ': nessun mint scoperto';
       return scan;
     }
-    const now = Date.now();
+    const now = nowMs();
     const fresh = [];
     for (let i = 0; i < disc.mints.length; i++) {
       const m = disc.mints[i];
       if (state.openPositions.some(function (p) { return p.mint === m; })) continue;
-      if (now - num(state.seenMints[m]) < (rescanGap.get(m) || RESCAN_AFTER_MS)) continue;
+      if (now - num(state.seenMints[m]) < (rescanGap.get(m) || RESCAN_AFTER_MS)) {
+        // token senza coppia ancora in attesa della sua rivalutazione programmata: nessuna richiesta inutile
+        if (noPairAttempts.has(m)) f.noPairSkipped = num(f.noPairSkipped) + 1;
+        continue;
+      }
       if (isMintBanned(m, now)) continue;
       fresh.push(m);
       if (fresh.length >= MAX_MINTS_PER_SCAN) break;
@@ -2055,6 +2959,8 @@ async function runScannerAgent() {
     }
 
     const best = await dsTokens(fresh);
+    // un reset durante l attesa di rete: nessuna scrittura nello stato della nuova sessione
+    if (sessionChanged(sid)) return scan;
     const pairs = new Map();
     const passed = [];
     for (let i = 0; i < fresh.length; i++) {
@@ -2063,18 +2969,31 @@ async function runScannerAgent() {
       if (firstTime) state.stats.scanned++;
       state.seenMints[mint] = now;
       const p = best.get(mint);
+      const entry = discoveryPool.get(mint);
+      f.checked = num(f.checked) + 1;
+      stageBySource(mint, 'checked');
       if (!p) {
+        // SENZA COPPIA: contatore separato da evaluated (che conta solo i token con una coppia valutata)
         scan.noPair++;
         f.noPair++;
-        rescanGap.set(mint, 300000);
+        stageBySource(mint, 'noPair');
+        const kind = classifyNoPair(mint, entry);
+        bump(f.noPairKinds, kind);
+        const n = (noPairAttempts.get(mint) || 0) + 1;
+        noPairAttempts.set(mint, n);
+        const sched = NOPAIR_SCHEDULE_S[kind];
+        rescanGap.set(mint, sched[Math.min(n - 1, sched.length - 1)] * 1000);
         continue;
       }
+      noPairAttempts.delete(mint);
       scan.evaluated++;
       f.evaluated++;
+      stageBySource(mint, 'evaluated');
       if (firstTime) f.uniqueEvaluated = num(f.uniqueEvaluated) + 1;
-      const entry = discoveryPool.get(mint);
+      else f.reevaluations = num(f.reevaluations) + 1;
       const hint = entry ? entry.hint : null;
-      const ev = evaluatePair(mint, p, now, hint);
+      const jupX = entry && entry.extra && entry.extra.jupStats ? { jup: entry.extra.jupStats } : null;
+      const ev = evaluatePair(mint, p, now, hint, jupX);
       if (ev.gatesPassed && ev.score > scan.bestScore) scan.bestScore = ev.score;
       recordEvaluation(mint, ev, scan);
       if (ev.ok) {
@@ -2092,12 +3011,15 @@ async function runScannerAgent() {
       if (need.length > 0) {
         try {
           const stats = await gtPoolStats(need.map(function (c) { return c.pairAddress; }));
+          if (sessionChanged(sid)) return scan;
           candidates = [];
           for (let i = 0; i < passed.length; i++) {
             const c = passed[i];
             const st = stats.get(c.pairAddress);
             if (st && !c.makers) {
-              const ev2 = evaluatePair(c.mint, pairs.get(c.mint), now, st);
+              const entry2 = discoveryPool.get(c.mint);
+              const jupX2 = entry2 && entry2.extra && entry2.extra.jupStats ? { jup: entry2.extra.jupStats } : null;
+              const ev2 = evaluatePair(c.mint, pairs.get(c.mint), now, st, jupX2);
               if (!ev2.ok) {
                 recordEvaluation(c.mint, ev2, scan, true);
                 continue;
@@ -2109,12 +3031,14 @@ async function runScannerAgent() {
           }
         } catch (err) {
           if (!isRateLimited(err)) noteSourceError('gecko', err);
+          if (sessionChanged(sid)) return scan;
           candidates = passed;
         }
       }
     }
     candidates.sort(function (a, b) { return b.score - a.score; });
     f.passedScore += candidates.length;
+    for (let ci = 0; ci < candidates.length; ci++) stageBySource(candidates[ci].mint, 'scoreOk');
     scan.candidates = candidates;
 
     f.scans++;
@@ -2132,12 +3056,13 @@ async function runScannerAgent() {
     state.agents.scanner = 'Ciclo #' + cycle + ': ' + candidates.length + ' candidati su ' + scan.evaluated + ' pool valutate' +
       ' (scarti: ' + joinTop(scan.reasons, 3) + ')';
     if (candidates.length > 0 || cycle % 6 === 0) {
-      addLog('SCAN #' + cycle + ' pool ' + scan.found + ', valutati ' + scan.evaluated + ', candidati ' + candidates.length +
+      addLog('SCAN #' + cycle + ' pool ' + scan.found + ', valutati ' + scan.evaluated + ', senza coppia ' + scan.noPair + ', candidati ' + candidates.length +
         ', miglior score ' + scan.bestScore.toFixed(0) + ', scarti: ' + joinTop(scan.reasons, 4));
     }
     return scan;
   } catch (err) {
     if (!isRateLimited(err)) noteSourceError('scanner', err);
+    if (sessionChanged(sid)) return scan;
     state.agents.scanner = isRateLimited(err) ? 'In cooldown rate-limit (attesa 30s)...' : 'Errore API: ' + err.message;
     return scan;
   }
@@ -2160,176 +3085,343 @@ async function runScannerAgent() {
 const rugCache = new Map();
 const rugUnknownSeen = {};
 
-const RUG_FATAL_NAMES = [
-  ['mint authority', 'MINT_AUTH'],
-  ['freeze authority', 'FREEZE_AUTH'],
-  ['copycat', 'COPYCAT'],
-  ['honeypot', 'HONEYPOT'],
-  ['permanent delegate', 'PERM_DELEGATE'],
-  ['transfer hook', 'TRANSFER_HOOK'],
-  ['non-transferable', 'NON_TRANSFERABLE'],
-  ['non transferable', 'NON_TRANSFERABLE']
-];
-
 function riskLabel(name) {
   return String(name).trim().slice(0, 32).split(' ').join('_').toUpperCase();
 }
 
+// ---------------------------------------------------------------------------
+// TABELLA ALIAS DEI RISCHI RUGCHECK (esplicita e mantenibile)
+// Ogni voce: cls = categoria di gestione, code = codice di audit, phrases = frasi che devono comparire come PAROLE INTERE
+// nel nome normalizzato del rischio (minuscolo, solo lettere/cifre separate da spazio): nessuna corrispondenza parziale
+// ('rug' non corrisponde a 'drug'). La prima voce che corrisponde vince: l ordine conta (single holder prima di top holders).
+// ---------------------------------------------------------------------------
+const RUG_RISK_ALIASES = [
+  { cls: 'fatal', code: 'MINT_AUTH', phrases: ['mint authority', 'mintable'] },
+  { cls: 'fatal', code: 'FREEZE_AUTH', phrases: ['freeze authority', 'freezable'] },
+  { cls: 'fatal', code: 'COPYCAT', phrases: ['copycat'] },
+  { cls: 'fatal', code: 'HONEYPOT', phrases: ['honeypot', 'honey pot'] },
+  { cls: 'fatal', code: 'PERM_DELEGATE', phrases: ['permanent delegate'] },
+  { cls: 'fatal', code: 'TRANSFER_HOOK', phrases: ['transfer hook'] },
+  { cls: 'fatal', code: 'NON_TRANSFERABLE', phrases: ['non transferable', 'nontransferable'] },
+  { cls: 'rugged', code: 'RUGGED', phrases: ['rugged', 'rug pull', 'rugpull'] },
+  { cls: 'transferFee', code: 'TRANSFER_FEE', phrases: ['transfer fee'] },
+  { cls: 'premigration', code: 'NOT_MIGRATED', phrases: ['bonding curve', 'transitioning from pump fun', 'no raydium liquidity pool'] },
+  { cls: 'lpProviders', code: 'LP_PROVIDERS_FEW', phrases: ['lp providers', 'liquidity providers'] },
+  { cls: 'lpUnlocked', code: 'LP_UNLOCKED', phrases: ['lp unlocked', 'unlocked lp', 'lp not locked', 'lp not burned', 'liquidity unlocked', 'liquidity not locked', 'liquidity not burned'] },
+  { cls: 'top1', code: 'TOP1_HOLDER', phrases: ['single holder', 'largest holder', 'top holder', 'top 1 holder', 'one holder'] },
+  { cls: 'creator', code: 'CREATOR_HOLDS', phrases: ['creator holdings', 'creator balance', 'creator holds', 'creator owns', 'creator supply'] },
+  { cls: 'insider', code: 'INSIDERS', phrases: ['insider', 'insiders', 'insider network', 'insider wallets', 'graph insiders'] },
+  { cls: 'top10', code: 'TOP10_HOLDERS', phrases: ['top 10 holders', 'top ten holders', 'top holders', 'high ownership', 'holders ownership', 'wallet concentration', 'holder concentration', 'ownership concentration'] },
+  { cls: 'correlation', code: 'HOLDER_CORRELATION', phrases: ['holder correlation', 'correlated holders'] },
+  { cls: 'mutable', code: 'MUTABLE', phrases: ['mutable metadata', 'metadata mutable'] },
+  { cls: 'lowLiq', code: 'LOW_LIQUIDITY', phrases: ['low liquidity'] },
+  { cls: 'metadata', code: 'METADATA_MISSING', phrases: ['no social media', 'no file metadata', 'no website', 'no twitter', 'no metadata', 'missing metadata', 'no image'] },
+  { cls: 'symbol', code: 'SYMBOL_MISMATCH', phrases: ['symbol mismatch', 'name mismatch'] }
+];
+
+// minuscolo, solo lettere e cifre separate da uno spazio ("Top 10 holders high ownership" -> "top 10 holders high ownership")
+function normRiskName(name) {
+  const str = String(name === undefined || name === null ? '' : name).toLowerCase();
+  let out = '';
+  let lastSpace = true;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str.charAt(i);
+    const isAlnum = (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9');
+    if (isAlnum) {
+      out += ch;
+      lastSpace = false;
+    } else if (!lastSpace) {
+      out += ' ';
+      lastSpace = true;
+    }
+  }
+  return out.trim();
+}
+
+// frase come sequenza di PAROLE INTERE nel nome normalizzato
+function hasPhrase(normName, phrase) {
+  return (' ' + normName + ' ').indexOf(' ' + phrase + ' ') >= 0;
+}
+
+function matchRugAlias(normName) {
+  for (let i = 0; i < RUG_RISK_ALIASES.length; i++) {
+    const ph = RUG_RISK_ALIASES[i].phrases;
+    for (let k = 0; k < ph.length; k++) {
+      if (hasPhrase(normName, ph[k])) return RUG_RISK_ALIASES[i];
+    }
+  }
+  return null;
+}
+
+// livelli RugCheck normalizzati: danger | warn | info | unknown (livello assente o non riconosciuto)
+function riskLevelOf(level) {
+  const l = String(level === undefined || level === null ? '' : level).trim().toLowerCase();
+  if (l === 'danger' || l === 'critical' || l === 'high' || l === 'severe' || l === 'error') return 'danger';
+  if (l === 'warn' || l === 'warning' || l === 'medium' || l === 'caution') return 'warn';
+  if (l === 'info' || l === 'good' || l === 'ok' || l === 'none' || l === 'safe' || l === 'low') return 'info';
+  return 'unknown';
+}
+
+// percentuale di un rischio: dal valore, altrimenti dal nome ("Single Holder Ownership (>60%)"), altrimenti dalla descrizione
+function riskPct(r) {
+  const fromValue = parsePctText(r.value);
+  if (fromValue !== null) return fromValue;
+  const fromName = parsePctText(r.name);
+  if (fromName !== null) return fromName;
+  return parsePctText(r.description);
+}
+
+// Validazione dello schema del report summary: un report non valido NON e mai un PASS (verdetto ERROR)
+function validateRugSummary(report) {
+  if (!report || typeof report !== 'object' || Array.isArray(report)) return 'il report non e un oggetto';
+  if (!Array.isArray(report.risks)) return 'campo risks mancante o non e un array';
+  for (let i = 0; i < report.risks.length; i++) {
+    const r = report.risks[i];
+    if (!r || typeof r !== 'object' || typeof r.name !== 'string') return 'rischio #' + i + ' malformato';
+  }
+  return '';
+}
+
 // Classificazione pura di un report summary di RugCheck (testabile senza rete).
-// ctx = { ageMin, dex }. Ritorna { verdict: PASS|BLOCK|PENDING, fatal[], warns[], points, ... }
+// ctx = { ageMin, dex, mint, pairAddress }. Ritorna { verdict: PASS|BLOCK|PENDING|ERROR, fatal[], warns[], points, ... }
+//  PASS    = verifiche essenziali completate (LP bloccata/bruciata verificata) e rischio accettabile
+//  BLOCK   = rischio grave confermato (anche un rischio DANGER non riconosciuto: politica fail-closed)
+//  PENDING = informazione essenziale non ancora disponibile (mai convertita in PASS dal solo passare del tempo)
+//  ERROR   = report non valido o errore tecnico
+// SCORE: score globale di RugCheck (somma dei punteggi di tutti i rischi) e score_normalised (0-100) sono conservati per
+// audit; RUG_MAX_SCORE si applica a residualScore = somma dei punteggi dei SOLI rischi non classificati (rischi gia gestiti
+// da una regola esplicita non vengono contati due volte). Ogni etichetta di warning vale una volta sola.
 function classifyRugReport(report, ctx) {
   const c = ctx || {};
-  const out = { verdict: 'PASS', fatal: [], warns: [], points: 0, residualScore: 0, lockedPct: null, pendingWhy: '', sizeFactor: 1, unknown: [] };
-  const risks = report && Array.isArray(report.risks) ? report.risks : [];
+  const out = {
+    verdict: 'PASS', fatal: [], warns: [], points: 0, residualScore: 0, lockedPct: null, pendingWhy: '', sizeFactor: 1, unknown: [],
+    audit: [], scoreRaw: null, scoreNormalised: null, lpEvidence: null, error: '', errorKind: '', duplicates: 0, token2022: false,
+    canonicalHint: false
+  };
+  const invalid = validateRugSummary(report);
+  if (invalid) {
+    out.verdict = 'ERROR';
+    out.error = 'schema: ' + invalid;
+    out.errorKind = 'SCHEMA';
+    return out;
+  }
+  const risks = report.risks;
   const dex = String(c.dex || '').toLowerCase();
   const ageMin = num(c.ageMin);
   const young = c.ageMin !== undefined && ageMin >= 0 && ageMin < RUG_LP_GRACE_MIN;
-  const lockedRaw = report ? parseFloat(report.lpLockedPct) : NaN;
-  const lockedKnown = Number.isFinite(lockedRaw);
+  const lockedParsed = numOrNull(report.lpLockedPct);
+  const lockedKnown = lockedParsed !== null && lockedParsed >= 0 && lockedParsed <= 100.0001;
+  const lockedRaw = lockedKnown ? lockedParsed : null;
+  out.scoreRaw = numOrNull(report.score);
+  out.scoreNormalised = numOrNull(report.score_normalised);
   let lpFlag = false;
   let lpLevel = '';
   let lpUnlockedPct = null;
   let mutableLevel = '';
   let holderRisk = false;
+  let fewProviders = false;
   let unknownDanger = 0;
+  const seen = {};
 
   function fatal(code) {
     if (out.fatal.indexOf(code) < 0) out.fatal.push(code);
   }
+  // un etichetta di warning conta UNA volta sola (nessuna somma ripetuta per lo stesso rischio)
   function warn(label, pts) {
-    if (out.warns.indexOf(label) < 0) out.warns.push(label);
+    if (out.warns.indexOf(label) >= 0) return;
+    out.warns.push(label);
     out.points += pts;
   }
+  function pend(why) {
+    if (!out.pendingWhy) out.pendingWhy = why;
+  }
+
+  if (report.rugged === true) fatal('RUGGED');
+  const tp = String(report.tokenProgram || '');
+  const tt = String(report.tokenType || '').toLowerCase();
+  out.token2022 = tp === TOKEN_2022_PROGRAM || tt.indexOf('token22') >= 0 || tt.indexOf('token-2022') >= 0 || tt.indexOf('2022') >= 0;
 
   for (let i = 0; i < risks.length; i++) {
-    const r = risks[i] || {};
-    const rawName = String(r.name || '');
-    const name = rawName.toLowerCase();
-    const level = String(r.level || '').toLowerCase();
+    const r = risks[i];
+    const rawName = String(r.name).trim();
+    const nname = normRiskName(rawName);
+    if (nname === '') continue;
+    const level = riskLevelOf(r.level);
     const rscore = num(r.score);
-    const pct = parsePctText(r.value);
-    if (name === '') continue;
-    // voci informative o positive: nessun impatto
-    if (level === 'info' || level === 'good' || level === 'ok' || level === 'none' || level === 'safe') continue;
-    if (has(name, 'revoked') || has(name, 'renounced') || has(name, 'disabled')) continue;
-
-    let matched = false;
-    for (let k = 0; k < RUG_FATAL_NAMES.length; k++) {
-      if (has(name, RUG_FATAL_NAMES[k][0])) {
-        fatal(RUG_FATAL_NAMES[k][1]);
-        matched = true;
-        break;
+    const pct = riskPct(r);
+    const key = nname + '|' + String(r.value === undefined || r.value === null ? '' : r.value) + '|' + level;
+    if (seen[key]) {
+      out.duplicates++;
+      continue;
+    }
+    seen[key] = 1;
+    const entry = { name: rawName.slice(0, 60), level: level, value: r.value === undefined || r.value === null ? '' : String(r.value).slice(0, 40), score: rscore, cls: '', code: '', why: '' };
+    if (out.audit.length < 40) out.audit.push(entry);
+    if (level === 'info') {
+      entry.cls = 'info';
+      entry.why = 'voce informativa';
+      continue;
+    }
+    if (hasPhrase(nname, 'revoked') || hasPhrase(nname, 'renounced') || hasPhrase(nname, 'disabled')) {
+      entry.cls = 'info';
+      entry.why = 'autorita revocata/disabilitata';
+      continue;
+    }
+    const al = matchRugAlias(nname);
+    if (!al) {
+      // rischio NON classificato: warn = 6 punti; danger o livello sconosciuto = fail-closed (policy esplicita)
+      entry.cls = 'unclassified';
+      out.residualScore += rscore;
+      out.unknown.push(rawName + ' (' + level + ')');
+      if (level === 'warn') {
+        warn(riskLabel(rawName), 6);
+        entry.why = 'warning non classificato (6 punti)';
+      } else {
+        unknownDanger++;
+        warn(riskLabel(rawName), 25);
+        if (RUG_UNKNOWN_DANGER_POLICY === 'block') {
+          fatal('UNKNOWN_DANGER');
+          entry.why = 'danger non riconosciuto: BLOCK (fail-closed)';
+        } else {
+          pend('UNKNOWN_DANGER_REVIEW');
+          entry.why = 'danger non riconosciuto: PENDING (revisione)';
+        }
       }
-    }
-    if (matched) continue;
-
-    if (has(name, 'rug')) {
-      fatal(has(name, 'creator') ? 'CREATOR_RUG' : 'RUGGED');
       continue;
     }
-    if (has(name, 'transfer fee')) {
-      if ((pct !== null && pct > 3) || (pct === null && level === 'danger')) fatal('TRANSFER_FEE');
-      else warn('TRANSFER_FEE_LOW', 10);
-      continue;
-    }
-    const lpName = has(name, 'lp unlocked') || has(name, 'lp not') || has(name, 'unlocked lp') ||
-      (has(name, 'liquidity') && (has(name, 'unlocked') || has(name, 'not locked') || has(name, 'not burned')));
-    if (lpName && !has(name, 'provider')) {
-      lpFlag = true;
-      lpLevel = level;
-      if (pct !== null) lpUnlockedPct = pct;
-      continue;
-    }
-    if (has(name, 'single holder') || has(name, 'largest holder') || has(name, 'one user')) {
-      holderRisk = true;
-      if ((pct !== null && pct >= RUG_MAX_TOP1_PCT) || (pct === null && level === 'danger')) fatal('TOP1_HOLDER');
-      else warn('TOP1_HOLDER_WARN', 8);
-      continue;
-    }
-    if (has(name, 'creator') && (has(name, 'balance') || has(name, 'holds') || has(name, 'owns') || has(name, 'supply'))) {
-      holderRisk = true;
-      if ((pct !== null && pct >= RUG_MAX_TOP1_PCT) || (pct === null && level === 'danger')) fatal('CREATOR_HOLDS');
-      else warn('CREATOR_HOLDS_WARN', 8);
-      continue;
-    }
-    if (has(name, 'insider')) {
-      if (pct !== null && pct >= 40) fatal('INSIDERS');
-      else warn('INSIDERS_WARN', 12);
-      continue;
-    }
-    if (has(name, 'top 10') || has(name, 'top holders') || (has(name, 'holders') && has(name, 'ownership'))) {
-      holderRisk = true;
-      if ((pct !== null && pct >= RUG_MAX_TOP10_PCT) || (pct === null && level === 'danger')) fatal('TOP10_HOLDERS');
-      else warn('TOP10_HOLDERS_WARN', 8);
-      continue;
-    }
-    if (has(name, 'mutable')) {
-      mutableLevel = level || 'warn';
-      continue;
-    }
-    if (has(name, 'provider')) {
-      warn('LP_PROVIDERS_FEW', 4);
-      continue;
-    }
-    if (has(name, 'low liquidity')) {
-      warn('LOW_LIQUIDITY', 12);
-      continue;
-    }
-    if (has(name, 'metadata') || has(name, 'social') || has(name, 'website') || has(name, 'twitter') || has(name, 'image')) {
-      warn('METADATA_MISSING', 3);
-      continue;
-    }
-    // rischio non classificato: warn = 6 punti, danger = 25 punti (due danger sconosciuti bloccano)
-    if (level === 'danger') {
-      unknownDanger++;
-      warn(riskLabel(rawName), 25);
-      out.residualScore += rscore;
-      out.unknown.push(rawName + ' (' + level + ')');
-    } else if (level === 'warn') {
-      warn(riskLabel(rawName), 6);
-      out.residualScore += rscore;
-      out.unknown.push(rawName + ' (' + level + ')');
+    entry.cls = al.cls;
+    entry.code = al.code;
+    const strongNoPct = pct === null && (level === 'danger' || level === 'unknown');
+    switch (al.cls) {
+      case 'fatal':
+        fatal(al.code);
+        entry.why = 'rischio fatale';
+        break;
+      case 'rugged':
+        fatal(hasPhrase(nname, 'creator') ? 'CREATOR_RUG' : 'RUGGED');
+        entry.why = 'token o creator con rug';
+        break;
+      case 'transferFee':
+        if ((pct !== null && pct > 3) || strongNoPct) {
+          fatal('TRANSFER_FEE');
+          entry.why = 'transfer fee elevata';
+        } else {
+          warn('TRANSFER_FEE_LOW', 10);
+          entry.why = 'transfer fee bassa';
+        }
+        break;
+      case 'premigration':
+        pend('NOT_MIGRATED');
+        entry.why = 'token non ancora migrato su una pool negoziabile';
+        break;
+      case 'lpProviders':
+        fewProviders = true;
+        warn('LP_PROVIDERS_FEW', 4);
+        entry.why = 'pochi provider di LP';
+        break;
+      case 'lpUnlocked':
+        lpFlag = true;
+        lpLevel = level;
+        if (pct !== null) lpUnlockedPct = pct;
+        entry.why = 'LP non bloccata/bruciata segnalata';
+        break;
+      case 'top1':
+        holderRisk = true;
+        if ((pct !== null && pct >= RUG_MAX_TOP1_PCT) || strongNoPct) {
+          fatal('TOP1_HOLDER');
+          entry.why = 'holder singolo troppo concentrato';
+        } else {
+          warn('TOP1_HOLDER_WARN', 8);
+          entry.why = 'holder singolo sotto soglia';
+        }
+        break;
+      case 'creator':
+        holderRisk = true;
+        if ((pct !== null && pct >= RUG_MAX_TOP1_PCT) || strongNoPct) {
+          fatal('CREATOR_HOLDS');
+          entry.why = 'creator con quota elevata';
+        } else {
+          warn('CREATOR_HOLDS_WARN', 8);
+          entry.why = 'creator con quota sotto soglia';
+        }
+        break;
+      case 'insider':
+        if ((pct !== null && pct >= 40) || (pct === null && level === 'danger')) {
+          fatal('INSIDERS');
+          entry.why = 'insider elevati';
+        } else {
+          warn('INSIDERS_WARN', 12);
+          entry.why = 'insider sotto soglia';
+        }
+        break;
+      case 'top10':
+        holderRisk = true;
+        if ((pct !== null && pct >= RUG_MAX_TOP10_PCT) || strongNoPct) {
+          fatal('TOP10_HOLDERS');
+          entry.why = 'concentrazione dei primi holder oltre soglia';
+        } else {
+          warn('TOP10_HOLDERS_WARN', 8);
+          entry.why = 'concentrazione sotto soglia';
+        }
+        break;
+      case 'correlation':
+        if (level === 'danger') {
+          fatal('HOLDER_CORRELATION');
+          entry.why = 'holder correlati (possibile bundle)';
+        } else {
+          warn('HIGH_HOLDER_CORRELATION', 6);
+          entry.why = 'correlazione tra holder';
+        }
+        break;
+      case 'mutable':
+        mutableLevel = level === 'danger' ? 'danger' : 'warn';
+        entry.why = 'metadata mutabili';
+        break;
+      case 'lowLiq':
+        warn('LOW_LIQUIDITY', 12);
+        entry.why = 'liquidita bassa secondo RugCheck';
+        break;
+      case 'metadata':
+        warn('METADATA_MISSING', 3);
+        entry.why = 'metadata o social assenti';
+        break;
+      case 'symbol':
+        warn('SYMBOL_MISMATCH', 6);
+        entry.why = 'nome/simbolo non coerenti';
+        break;
+      default:
+        break;
     }
   }
 
-  // --- LP: bloccata/bruciata? ---
-  const lpTrusted = RUG_LP_TRUSTED_DEX.indexOf(dex) >= 0;
-  const fewProviders = out.warns.indexOf('LP_PROVIDERS_FEW') >= 0;
+  // --- LP: la sicurezza NON dipende dal nome del DEX. Serve evidenza esplicita di LP bloccata/bruciata. ---
   const pumpOrigin = String(c.mint || '').slice(-4) === 'pump';
+  out.canonicalHint = RUG_LP_TRUSTED_DEX.indexOf(dex) >= 0 && pumpOrigin;
   let locked = null;
   if (lockedKnown) locked = lockedRaw;
   else if (lpUnlockedPct !== null) locked = 100 - lpUnlockedPct;
   out.lockedPct = locked;
-  // Fiducia nella piattaforma (es. pumpswap): PumpSwap e permissionless, solo il pool canonico di migrazione da pump.fun
-  // ha la LP bruciata. La fiducia vale solo se RugCheck NON sa la percentuale di LP bloccata e un solo wallet non detiene
-  // la LP (pochi provider). Se RugCheck riporta esplicitamente LP non bloccata, il dato vince (RUG_TRUST_OVERRIDES_LP=1
-  // ripristina la vecchia fiducia, ma solo per mint pump.fun).
-  const trustOk = lpTrusted && !fewProviders && (locked === null || (RUG_TRUST_OVERRIDES_LP && pumpOrigin));
-  const lpPendingYoung = locked !== null && locked <= 0.0001 && young;
-  let lpConcern = false;
-  if (lpFlag || (lockedKnown && lockedRaw < RUG_MIN_LP_LOCKED_PCT)) {
+  out.lpEvidence = { source: 'summary', lockedPct: lockedRaw, flaggedUnlocked: lpFlag, providersFew: fewProviders, canonicalHint: out.canonicalHint };
+  const young0 = locked !== null && locked <= 0.0001 && young;
+  if (!lockedKnown && !lpFlag) {
+    // nessuna informazione sulla LP: la verifica essenziale manca, MAI un PASS implicito
+    pend('LP_LOCK_UNKNOWN');
+  } else if (lpFlag || (lockedKnown && lockedRaw < RUG_MIN_LP_LOCKED_PCT)) {
     if (locked !== null && locked >= RUG_MIN_LP_LOCKED_PCT) {
       warn('LP_PARTIAL', 6);
-    } else if (trustOk) {
-      warn('LP_TRUSTED_PLATFORM', 5);
-    } else if (fewProviders && !lpPendingYoung) {
+    } else if ((locked === null || young0) && young) {
+      pend('LP_NOT_INDEXED');
+    } else if (fewProviders) {
       // LP non verificata in mano a pochi wallet: ritiro dell intera liquidita in una sola transazione
       fatal('LP_FEW_UNLOCKED');
-      lpConcern = true;
-    } else if (locked !== null && locked <= 0.0001 && young) {
-      out.pendingWhy = 'LP_NOT_INDEXED';
-      lpConcern = true;
-    } else if (locked === null && lpLevel !== 'danger') {
-      warn('LP_UNKNOWN', 10);
-      lpConcern = true;
-    } else if (locked === null && young) {
-      out.pendingWhy = 'LP_NOT_INDEXED';
-      lpConcern = true;
+    } else if (locked === null) {
+      if (lpLevel === 'danger') fatal('LP_UNLOCKED');
+      else pend('LP_LOCK_UNKNOWN');
     } else {
       fatal('LP_UNLOCKED');
-      lpConcern = true;
     }
   }
+  const lpConcern = lpFlag || (lockedKnown && lockedRaw < RUG_MIN_LP_LOCKED_PCT);
 
   // --- Metadata mutabili: fatali solo ad alto rischio ---
   if (mutableLevel) {
@@ -2341,20 +3433,232 @@ function classifyRugReport(report, ctx) {
   if (unknownDanger >= 2) fatal('MULTI_DANGER');
   if (out.points >= RUG_MAX_POINTS) fatal('RISK_POINTS');
   if (out.residualScore > RUG_MAX_SCORE) fatal('RESIDUAL_SCORE');
+  if (RUG_MAX_NORMALISED > 0 && out.scoreNormalised !== null && out.scoreNormalised > RUG_MAX_NORMALISED) fatal('SCORE_NORMALISED');
 
   out.verdict = out.fatal.length > 0 ? 'BLOCK' : (out.pendingWhy ? 'PENDING' : 'PASS');
   out.sizeFactor = out.points >= 40 ? 0.5 : (out.points >= 20 ? 0.75 : 1);
   return out;
 }
 
+function pickKey(o, keys) {
+  if (!o || typeof o !== 'object') return undefined;
+  for (let i = 0; i < keys.length; i++) {
+    if (o[keys[i]] !== undefined && o[keys[i]] !== null) return o[keys[i]];
+  }
+  return undefined;
+}
+
+// Dati LP della POOL specifica dal report completo (mercati con indirizzo pubkey). Lettura difensiva: nomi di campo in
+// camelCase o snake_case. NOTA: lo schema e dedotto dalla documentazione di terzi, non verificato su payload live.
+function extractPoolLp(full, pairAddress) {
+  const res = { marketFound: false, marketsCount: 0, lockedPct: null, providers: null, earliestUnlockMs: null, lockerCount: 0, marketType: '', source: 'full' };
+  const markets = full && Array.isArray(full.markets) ? full.markets : [];
+  res.marketsCount = markets.length;
+  for (let i = 0; i < markets.length; i++) {
+    const m = markets[i];
+    if (!m || typeof m !== 'object') continue;
+    const addr = pickKey(m, ['pubkey', 'address', 'pairAddress']);
+    if (typeof addr === 'string' && addr === pairAddress) {
+      res.marketFound = true;
+      res.marketType = String(pickKey(m, ['marketType', 'market_type']) || '');
+      const lp = m.lp && typeof m.lp === 'object' ? m.lp : {};
+      const lk = numOrNull(pickKey(lp, ['lpLockedPct', 'lp_locked_pct']));
+      res.lockedPct = lk !== null && lk >= 0 && lk <= 100.0001 ? lk : null;
+      break;
+    }
+  }
+  const prov = numOrNull(pickKey(full, ['totalLPProviders', 'total_lp_providers']));
+  res.providers = prov !== null && prov >= 0 ? prov : null;
+  const lockers = pickKey(full, ['lpLockers', 'lp_lockers']) || pickKey(full, ['lockers']);
+  if (lockers && typeof lockers === 'object') {
+    const vals = Array.isArray(lockers) ? lockers : Object.keys(lockers).map(function (k) { return lockers[k]; });
+    for (let j = 0; j < vals.length; j++) {
+      const ud = numOrNull(pickKey(vals[j], ['unlockDate', 'unlock_date']));
+      res.lockerCount++;
+      if (ud !== null && ud > 0) {
+        const ms = ud < 1e12 ? ud * 1000 : ud;
+        if (res.earliestUnlockMs === null || ms < res.earliestUnlockMs) res.earliestUnlockMs = ms;
+      }
+    }
+  }
+  return res;
+}
+
+// Verifiche sul report COMPLETO: autorita, rugged, commissioni di trasferimento e LP della pool specifica.
+// Puo solo PEGGIORARE un PASS provvisorio (mai migliorare BLOCK/ERROR/PENDING).
+function enrichRugWithFullReport(base, full, ctx) {
+  const out = Object.assign({}, base, { fatal: base.fatal.slice(), warns: base.warns.slice(), audit: base.audit.slice() });
+  const c = ctx || {};
+  if (base.verdict !== 'PASS') return out;
+  function fatal(code) {
+    if (out.fatal.indexOf(code) < 0) out.fatal.push(code);
+  }
+  function warn(label, pts) {
+    if (out.warns.indexOf(label) >= 0) return;
+    out.warns.push(label);
+    out.points += pts;
+  }
+  if (!full || typeof full !== 'object' || Array.isArray(full)) {
+    out.pendingWhy = 'FULL_REPORT_INVALID';
+    out.verdict = 'PENDING';
+    return out;
+  }
+  if (full.rugged === true) fatal('RUGGED');
+  const tokenObj = full.token && typeof full.token === 'object' ? full.token : {};
+  const mintA = pickKey(full, ['mintAuthority', 'mint_authority']) !== undefined ? pickKey(full, ['mintAuthority', 'mint_authority']) : pickKey(tokenObj, ['mintAuthority', 'mint_authority']);
+  const freezeA = pickKey(full, ['freezeAuthority', 'freeze_authority']) !== undefined ? pickKey(full, ['freezeAuthority', 'freeze_authority']) : pickKey(tokenObj, ['freezeAuthority', 'freeze_authority']);
+  if (typeof mintA === 'string' && mintA.length > 0) fatal('MINT_AUTH');
+  if (typeof freezeA === 'string' && freezeA.length > 0) fatal('FREEZE_AUTH');
+  const tf = full.transferFee && typeof full.transferFee === 'object' ? numOrNull(full.transferFee.pct) : null;
+  if (tf !== null && tf > 3) fatal('TRANSFER_FEE');
+
+  const lp = extractPoolLp(full, c.pairAddress);
+  out.lpEvidence = Object.assign({}, base.lpEvidence || {}, { source: 'full', marketFound: lp.marketFound, poolLockedPct: lp.lockedPct, providers: lp.providers, lockerCount: lp.lockerCount, marketType: lp.marketType });
+  if (c.pairAddress) {
+    if (!lp.marketFound) {
+      out.pendingWhy = out.pendingWhy || 'POOL_NOT_INDEXED';
+    } else if (lp.lockedPct === null) {
+      out.pendingWhy = out.pendingWhy || 'LP_LOCK_UNKNOWN';
+    } else {
+      out.lockedPct = lp.lockedPct;
+      if (lp.lockedPct < RUG_MIN_LP_LOCKED_PCT) {
+        const young = c.ageMin !== undefined && num(c.ageMin) >= 0 && num(c.ageMin) < RUG_LP_GRACE_MIN;
+        if (young && lp.lockedPct <= 0.0001) out.pendingWhy = out.pendingWhy || 'LP_NOT_INDEXED';
+        else fatal(base.lpEvidence && base.lpEvidence.providersFew ? 'LP_FEW_UNLOCKED' : 'LP_UNLOCKED');
+      }
+    }
+  }
+  if (lp.earliestUnlockMs !== null && lp.lockerCount > 0) {
+    const remainingH = (lp.earliestUnlockMs - nowMs()) / 3600000;
+    if (remainingH < RUG_MIN_LOCK_REMAINING_H) warn(remainingH < 0 ? 'LP_LOCK_EXPIRED' : 'LP_LOCK_EXPIRING', 8);
+  }
+  out.verdict = out.fatal.length > 0 ? 'BLOCK' : (out.pendingWhy ? 'PENDING' : 'PASS');
+  out.sizeFactor = out.points >= 40 ? 0.5 : (out.points >= 20 ? 0.75 : 1);
+  return out;
+}
+
+// Verifica on-chain INDIPENDENTE da RugCheck (getAccountInfo jsonParsed del mint): autorita attive ed estensioni Token-2022.
+// Funzione pura: riceve result.value di getAccountInfo. Un campo authority assente NON equivale a null.
+function classifyMintAccount(acct) {
+  const out = { ok: false, fatal: [], warns: [], unknownExt: [], extensions: [], program: '', error: '' };
+  if (!acct || typeof acct !== 'object') {
+    out.error = 'account assente';
+    return out;
+  }
+  const data = acct.data;
+  const parsed = data && typeof data === 'object' ? data.parsed : null;
+  const info = parsed && typeof parsed === 'object' ? parsed.info : null;
+  if (!parsed || parsed.type !== 'mint' || !info || typeof info !== 'object') {
+    out.error = 'account non e un mint decodificato';
+    return out;
+  }
+  out.program = String(data.program || '');
+  if (info.mintAuthority === undefined || info.freezeAuthority === undefined) {
+    out.error = 'campi authority assenti';
+    return out;
+  }
+  if (info.mintAuthority !== null) out.fatal.push('MINT_AUTH');
+  if (info.freezeAuthority !== null) out.fatal.push('FREEZE_AUTH');
+  const exts = Array.isArray(info.extensions) ? info.extensions : [];
+  const benign = ['metadatapointer', 'tokenmetadata', 'groupmemberpointer', 'grouppointer', 'tokengroup', 'tokengroupmember', 'immutableowner',
+    'memotransfer', 'cpiguard', 'interestbearingconfig', 'scaleduiamountconfig', 'mintcloseauthority', 'confidentialtransfermint', 'confidentialtransferfeeconfig'];
+  for (let i = 0; i < exts.length; i++) {
+    const e = exts[i] || {};
+    const name = String(e.extension || e.type || '').toLowerCase();
+    const st = e.state && typeof e.state === 'object' ? e.state : {};
+    out.extensions.push(name);
+    if (name === 'permanentdelegate') out.fatal.push('PERM_DELEGATE');
+    else if (name === 'transferhook') {
+      const hp = st.programId;
+      if (hp !== null && hp !== undefined && hp !== '') out.fatal.push('TRANSFER_HOOK');
+    } else if (name === 'nontransferable') out.fatal.push('NON_TRANSFERABLE');
+    else if (name === 'transferfeeconfig') {
+      const nf = st.newerTransferFee || st.olderTransferFee || {};
+      const bps = numOrNull(nf.transferFeeBasisPoints);
+      if (bps === null || bps > 300) out.fatal.push('TRANSFER_FEE');
+      else if (bps > 0) out.warns.push('TRANSFER_FEE_LOW');
+    } else if (name === 'defaultaccountstate') {
+      if (String(st.accountState || st.state || '').toLowerCase() !== 'initialized') out.fatal.push('DEFAULT_FROZEN');
+    } else if (name === 'pausableconfig') out.fatal.push('PAUSABLE');
+    else if (benign.indexOf(name) < 0) out.unknownExt.push(name);
+  }
+  out.ok = true;
+  return out;
+}
+
+async function fetchOnchainMint(mint) {
+  const data = await fetchJson(SOLANA_RPC_URL, 7000, null, {
+    method: 'POST', key: 'solana-rpc', retries: 1,
+    body: { jsonrpc: '2.0', id: 1, method: 'getAccountInfo', params: [mint, { encoding: 'jsonParsed', commitment: 'confirmed' }] }
+  });
+  if (!data || typeof data !== 'object' || data.error) throw new Error('RPC: ' + (data && data.error && data.error.message ? String(data.error.message).slice(0, 60) : 'risposta non valida'));
+  const value = data.result && data.result.value;
+  if (!value) throw new Error('RPC: account non trovato');
+  return classifyMintAccount(value);
+}
+
+
+// Classificazione pura di un report summary di RugCheck (testabile senza rete).
+// ctx = { ageMin, dex }. Ritorna { verdict: PASS|BLOCK|PENDING, fatal[], warns[], points, ... }
 function rugResult(base, extra) {
-  const res = Object.assign({ verdict: 'ERROR', fatal: [], warns: [], points: 0, sizeFactor: 1, pendingWhy: '', lockedPct: null, unknown: [] }, base, extra || {});
+  const res = Object.assign({
+    verdict: 'ERROR', fatal: [], warns: [], points: 0, sizeFactor: 1, pendingWhy: '', lockedPct: null, unknown: [],
+    audit: [], lpEvidence: null, errorKind: '', onchain: null, expired: false
+  }, base, extra || {});
+  // solo PASS autorizza un ingresso: PENDING ed ERROR non diventano mai PASS
   res.pass = res.verdict === 'PASS';
   return res;
 }
 
+// Classe dell errore di rete/HTTP per la telemetria
+function rugErrKind(err) {
+  if (!err) return 'UNKNOWN';
+  if (err.name === 'AbortError') return 'TIMEOUT';
+  if (err.status === 429) return 'HTTP_429';
+  if (err.code === 'COOLDOWN') return 'COOLDOWN';
+  if (err.status !== undefined && err.status >= 500) return 'HTTP_5XX';
+  if (err.status !== undefined) return 'HTTP_' + err.status;
+  if (err instanceof SyntaxError) return 'INVALID_JSON';
+  return 'NETWORK';
+}
+
+// Politica di attesa PROGRESSIVA per i PENDING: 30s, 60s, 120s, 240s, 480s, poi il token viene abbandonato
+// (cooldown di 30 minuti): il passare del tempo NON trasforma mai un PENDING in PASS.
+function pendingPolicy(mint, why, now) {
+  if (!state.rugWatch) state.rugWatch = {};
+  let w = state.rugWatch[mint];
+  if (!w) {
+    w = { firstAt: now, attempts: 0, lastWhy: why };
+    state.rugWatch[mint] = w;
+    state.funnel.rugPendingUnique = num(state.funnel.rugPendingUnique) + 1;
+  }
+  w.attempts++;
+  w.lastWhy = why;
+  w.lastAt = now;
+  const waited = now - w.firstAt;
+  if (w.attempts > RUG_PENDING_SCHEDULE_S.length || waited > RUG_PENDING_MAX_MIN * 60000) {
+    return { expired: true, ttlMs: RUG_PENDING_EXPIRED_BAN_MS, attempts: w.attempts, waitedMs: waited };
+  }
+  return { expired: false, ttlMs: RUG_PENDING_SCHEDULE_S[w.attempts - 1] * 1000, attempts: w.attempts, waitedMs: waited };
+}
+
+function pruneRugWatch(now) {
+  if (!state.rugWatch) return;
+  const keys = Object.keys(state.rugWatch);
+  for (let i = 0; i < keys.length; i++) {
+    const w = state.rugWatch[keys[i]];
+    if (now - num(w.lastAt || w.firstAt) > 2 * 60 * 60 * 1000) delete state.rugWatch[keys[i]];
+  }
+  const left = Object.keys(state.rugWatch);
+  if (left.length > 300) {
+    left.sort(function (a, b) { return num(state.rugWatch[a].lastAt) - num(state.rugWatch[b].lastAt); });
+    for (let k = 0; k < left.length - 300; k++) delete state.rugWatch[left[k]];
+  }
+}
+
 async function runRugCheckAgent(candidate) {
-  const now = Date.now();
+  const sid = state.sessionId;
+  const now = nowMs();
   const hit = rugCache.get(candidate.mint);
   if (hit && hit.until > now) {
     state.agents.rug = hit.res.verdict + ' ' + candidate.ticker + ' (cache)';
@@ -2363,23 +3667,55 @@ async function runRugCheckAgent(candidate) {
   const f = state.funnel;
   f.rugChecked++;
   state.agents.rug = 'Analisi ' + candidate.ticker + '...';
+  const ctx = { ageMin: candidate.ageMin, dex: candidate.dex, mint: candidate.mint, pairAddress: candidate.pairAddress || '' };
   let res;
   let ttl = RUG_CACHE_ERROR_MS;
   try {
     const report = await fetchJson('https://api.rugcheck.xyz/v1/tokens/' + candidate.mint + '/report/summary', 7000, null, { retries: 1 });
-    if (!report || typeof report !== 'object' || !Array.isArray(report.risks)) throw new Error('risposta non valida');
-    res = rugResult(classifyRugReport(report, { ageMin: candidate.ageMin, dex: candidate.dex, mint: candidate.mint }), { score: num(report.score) });
-    ttl = res.verdict === 'PASS' ? RUG_CACHE_OK_MS : (res.verdict === 'BLOCK' ? RUG_CACHE_BLOCK_MS : RUG_CACHE_PENDING_MS);
+    const base = classifyRugReport(report, ctx);
+    res = rugResult(base, { score: num(report && report.score) });
+    if (res.verdict === 'PASS' && RUG_FULL_REPORT && candidate.pairAddress) {
+      // verifica sulla POOL specifica (report completo): puo solo peggiorare il verdetto
+      try {
+        const full = await fetchJson('https://api.rugcheck.xyz/v1/tokens/' + candidate.mint + '/report', 9000, null, { retries: 1 });
+        res = rugResult(enrichRugWithFullReport(res, full, ctx), { score: res.score });
+      } catch (err2) {
+        res = rugResult(res, { verdict: 'PENDING', pendingWhy: 'FULL_REPORT_UNAVAILABLE', errorKind: rugErrKind(err2) });
+      }
+    }
+    // verifica on-chain indipendente (solo con SOLANA_RPC_URL): autorita attive o estensioni Token-2022 pericolose
+    if (res.verdict === 'PASS' && (SOLANA_RPC_URL || (res.token2022 && RUG_TOKEN2022_POLICY === 'verify'))) {
+      let oc = null;
+      if (SOLANA_RPC_URL) {
+        try {
+          oc = await fetchOnchainMint(candidate.mint);
+        } catch (err3) {
+          oc = { ok: false, error: err3 && err3.message ? String(err3.message).slice(0, 80) : 'errore', fatal: [], warns: [], unknownExt: [] };
+        }
+      }
+      res = rugResult(applyOnchainCheck(res, oc), { score: res.score });
+    }
+    if (res.verdict === 'ERROR') {
+      ttl = RUG_CACHE_ERROR_MS;
+    } else {
+      ttl = res.verdict === 'PASS' ? RUG_CACHE_OK_MS : (res.verdict === 'BLOCK' ? RUG_CACHE_BLOCK_MS : RUG_CACHE_PENDING_MS);
+    }
   } catch (err) {
     if (err && err.status === 404) {
-      res = rugResult({ verdict: 'PENDING', pendingWhy: 'NOT_INDEXED', warns: ['NOT_INDEXED'] });
+      res = rugResult({ verdict: 'PENDING', pendingWhy: 'NOT_INDEXED', warns: ['NOT_INDEXED'], errorKind: 'HTTP_404' });
       ttl = RUG_CACHE_PENDING_MS;
     } else {
-      res = rugResult({ verdict: 'ERROR' }, { error: err && err.name === 'AbortError' ? 'timeout' : (err && err.message ? err.message : 'errore') });
-      ttl = RUG_CACHE_ERROR_MS;
+      const kind = rugErrKind(err);
+      res = rugResult({ verdict: 'ERROR', errorKind: kind }, { error: kind === 'TIMEOUT' ? 'timeout' : (err && err.message ? err.message : 'errore') });
+      // dopo un 429 si rispetta il cooldown locale dell endpoint prima di riprovare
+      const st429 = netStats.rugcheck;
+      ttl = kind === 'HTTP_429' && st429 && st429.until > nowMs() ? Math.max(RUG_CACHE_ERROR_MS, st429.until - nowMs()) : RUG_CACHE_ERROR_MS;
     }
   }
+  // un reset di sessione durante l attesa: il risultato non deve toccare lo stato della nuova sessione
+  if (sessionChanged(sid)) return res;
 
+  if (res.verdict === 'ERROR' && res.errorKind === 'SCHEMA') bump(f.rugErrKinds, 'SCHEMA');
   for (let u = 0; u < res.unknown.length; u++) {
     if (!rugUnknownSeen[res.unknown[u]]) {
       rugUnknownSeen[res.unknown[u]] = 1;
@@ -2388,6 +3724,15 @@ async function runRugCheckAgent(candidate) {
   }
   for (let w = 0; w < res.warns.length; w++) bump(f.rugWarns, res.warns[w]);
 
+  const tnow = nowMs();
+  if (res.verdict === 'PASS' || res.verdict === 'BLOCK') {
+    const watched = state.rugWatch && state.rugWatch[candidate.mint];
+    if (watched) {
+      f.rugPendingResolved = num(f.rugPendingResolved) + 1;
+      f.rugPendingWaitMs = num(f.rugPendingWaitMs) + (tnow - num(watched.firstAt));
+      delete state.rugWatch[candidate.mint];
+    }
+  }
   if (res.verdict === 'PASS') {
     f.rugPass++;
     state.agents.rug = 'PASS ' + candidate.ticker + ' (score ' + num(res.score) + ', ' + res.warns.length + ' warn, ' + res.points + ' pt)';
@@ -2401,16 +3746,59 @@ async function runRugCheckAgent(candidate) {
     pushReject(candidate.ticker, candidate.mint, 'RUG', 'RugCheck ' + res.fatal.join(','));
   } else if (res.verdict === 'PENDING') {
     f.rugPending++;
-    state.agents.rug = 'PENDING ' + candidate.ticker + ' (' + res.pendingWhy + ')';
-    addLog('WAIT ' + candidate.ticker + ' RugCheck in attesa di indicizzazione (' + res.pendingWhy + '), riprovo tra 60s');
+    bump(f.rugPendingWhy, res.pendingWhy || 'ALTRO');
+    const pp = pendingPolicy(candidate.mint, res.pendingWhy || 'ALTRO', tnow);
+    ttl = pp.ttlMs;
+    res.pendingAttempts = pp.attempts;
+    if (pp.expired) {
+      res.expired = true;
+      f.rugPendingExpired = num(f.rugPendingExpired) + 1;
+      setMintCooldown(candidate.mint, 'RUG_PENDING', RUG_PENDING_EXPIRED_BAN_MS);
+      state.agents.rug = 'PENDING scaduto ' + candidate.ticker + ' (' + res.pendingWhy + ')';
+      addLog('SKIP ' + candidate.ticker + ' RugCheck ancora in attesa (' + res.pendingWhy + ') dopo ' + pp.attempts + ' tentativi / ' + Math.round(pp.waitedMs / 60000) + ' min: abbandonato per 30 min, MAI promosso a PASS');
+    } else {
+      state.agents.rug = 'PENDING ' + candidate.ticker + ' (' + res.pendingWhy + ')';
+      addLog('WAIT ' + candidate.ticker + ' RugCheck in attesa (' + res.pendingWhy + '), tentativo ' + pp.attempts + ', riprovo tra ' + Math.round(pp.ttlMs / 1000) + 's');
+    }
+    pruneRugWatch(tnow);
   } else {
     f.rugError++;
+    bump(f.rugErrKinds, res.errorKind || 'UNKNOWN');
     state.stats.rugBlocks++;
     state.agents.rug = 'FAIL-CLOSED su ' + candidate.ticker;
-    addLog('SKIP ' + candidate.ticker + ' RugCheck non raggiungibile (' + res.error + '), niente ingresso al buio');
+    addLog('SKIP ' + candidate.ticker + ' RugCheck non utilizzabile (' + (res.errorKind || '') + ': ' + res.error + '), niente ingresso al buio');
   }
-  rugCache.set(candidate.mint, { until: Date.now() + ttl, res: res });
+  rugCache.set(candidate.mint, { until: nowMs() + ttl, res: res });
   return res;
+}
+
+// Integra l esito del controllo on-chain nel verdetto (mai migliorativo di BLOCK/PENDING/ERROR)
+function applyOnchainCheck(res, oc) {
+  const out = Object.assign({}, res, { fatal: res.fatal.slice(), warns: res.warns.slice() });
+  out.onchain = oc ? { ok: !!oc.ok, error: oc.error || '', extensions: oc.extensions || [], program: oc.program || '' } : null;
+  if (res.verdict !== 'PASS') return out;
+  function fatal(code) {
+    if (out.fatal.indexOf(code) < 0) out.fatal.push(code);
+  }
+  const needsExt = res.token2022 && RUG_TOKEN2022_POLICY !== 'allow';
+  if (res.token2022 && RUG_TOKEN2022_POLICY === 'block') fatal('TOKEN2022');
+  if (oc && oc.ok) {
+    for (let i = 0; i < oc.fatal.length; i++) fatal(oc.fatal[i]);
+    for (let j = 0; j < oc.warns.length; j++) {
+      if (out.warns.indexOf(oc.warns[j]) < 0) {
+        out.warns.push(oc.warns[j]);
+        out.points += 5;
+      }
+    }
+    if (oc.unknownExt.length > 0 && out.fatal.length === 0) out.pendingWhy = 'TOKEN2022_UNKNOWN_EXT';
+  } else if (needsExt || RUG_REQUIRE_ONCHAIN) {
+    // Token-2022 (o on-chain obbligatorio) senza verifica riuscita: informazione essenziale mancante
+    if (out.fatal.length === 0) out.pendingWhy = needsExt ? 'TOKEN2022_UNVERIFIED' : 'ONCHAIN_UNAVAILABLE';
+  } else if (oc && !oc.ok) {
+    if (out.warns.indexOf('ONCHAIN_UNAVAILABLE') < 0) out.warns.push('ONCHAIN_UNAVAILABLE');
+  }
+  out.verdict = out.fatal.length > 0 ? 'BLOCK' : (out.pendingWhy ? 'PENDING' : 'PASS');
+  return out;
 }
 
 // ============================================================================
@@ -2421,30 +3809,118 @@ async function runRugCheckAgent(candidate) {
 //        meno la riserva per le fee di rete nel caso peggiore (tutti i retry).
 // FLOOR DI EFFICIENZA (v3.1.0): se la size calcolata e sotto MIN_TRADE_USD sale a MIN_TRADE_USD (le fee fisse
 // di rete pesano meno in percentuale), ma solo se i tetti di liquidita e cassa lo consentono.
+// Perdita percentuale STIMATA per unita di size, con costi di esecuzione, impatto e scenario di stress:
+// stop nominale + (fee AMM + slippage base + impatto) in ingresso e in uscita + fee di rete + gap oltre lo stop (stress)
+function estimateLossPct(cand, sizeUsd) {
+  const liq = Math.max(1, num(cand.liqUsd));
+  const depth = cand.poolKind && cand.poolKind !== 'CPMM' ? CLMM_DEPTH_FACTOR : 1;
+  const impactPct = 2 * sizeUsd / (liq * depth) * 100;
+  const nominal = (1 - EX.stopLoss) * 100;
+  const entryCost = FEE_SWAP_PCT + BASE_SLIPPAGE_PCT + impactPct;
+  const exitCost = FEE_SWAP_PCT + BASE_SLIPPAGE_PCT + impactPct;
+  const feeUsd = (txFeeTotalSol(false, 0) + txFeeTotalSol(true, 0)) * getSolUsd();
+  const feePct = sizeUsd > 0 ? feeUsd / sizeUsd * 100 : 0;
+  return { total: nominal + entryCost + exitCost + STRESS_EXTRA_LOSS_PCT + feePct, nominal: nominal, entryCost: entryCost, exitCost: exitCost, feePct: feePct, impactPct: impactPct };
+}
+
+// Rischio a mercato stimato delle posizioni aperte (USD): costo residuo non recuperato x perdita tipica (senza impatto)
+function openRiskUsd() {
+  let sum = 0;
+  const lossFrac = ((1 - EX.stopLoss) * 100 + 2 * (FEE_SWAP_PCT + BASE_SLIPPAGE_PCT) + STRESS_EXTRA_LOSS_PCT) / 100;
+  for (let i = 0; i < state.openPositions.length; i++) {
+    const p = state.openPositions[i];
+    sum += Math.max(0, num(p.outlayUsd) - num(p.realizedPartialUsd)) * (p.tp1 ? 0.25 : 1) * lossFrac * (num(p.tokens) > 0 ? 1 : 0);
+  }
+  return sum;
+}
+
+function exposureUsd() {
+  let sum = 0;
+  for (let i = 0; i < state.openPositions.length; i++) sum += Math.max(0, num(state.openPositions[i].costBasisRemaining));
+  return sum;
+}
+
+// Size = budget di rischio / perdita percentuale stimata. Il minimo per trade NON supera mai il budget: se la posizione minima
+// ammissibile e troppo grande rispetto al rischio consentito il candidato e RIFIUTATO (return 0).
 function runSizerAgent(cand, rug) {
   const eq = calcTotalEquity();
-  let pct = SIZE_PCT;
-  if (state.stats.consecutiveLosses >= CONSEC_LOSS_HALVE) pct = pct / 2;
-  const scoreFactor = 0.7 + 0.3 * ramp(cand.score, MIN_ENTRY_SCORE, 85);
-  const rugFactor = rug && rug.sizeFactor ? rug.sizeFactor : 1;
-  let target = eq * pct * scoreFactor * rugFactor;
-  let floored = false;
-  if (target < MIN_TRADE_USD) {
-    target = MIN_TRADE_USD;
-    floored = true;
-  }
-  const liqCap = cand.liqUsd * MAX_SIZE_LIQ_FRAC;
-  if (target > liqCap) target = liqCap;
-  const feeReserveUsd = worstCaseSol(false) * getSolUsd();
-  const maxAffordable = state.availableCash - feeReserveUsd;
-  if (target > maxAffordable) target = maxAffordable;
-
-  if (target < MIN_TRADE_USD) {
-    state.agents.sizer = 'Cassa insufficiente (< ' + usd(MIN_TRADE_USD) + ')';
+  if (!(eq > 0)) {
+    state.agents.sizer = 'Equity non positiva';
     return 0;
   }
-  state.agents.sizer = 'Size ' + usd(target) + ' (' + Math.round(pct * 100) + '% eq x score ' + scoreFactor.toFixed(2) + ' x rug ' + rugFactor.toFixed(2) + (floored ? ', floor ' + usd(MIN_TRADE_USD) : '') + ')';
-  return round(target, 2);
+  const notes = [];
+  let f = 1;
+  if (state.stats.consecutiveLosses >= CONSEC_LOSS_HALVE) {
+    f *= 0.5;
+    notes.push('serie perdente x0.5');
+  }
+  const scoreFactor = 0.7 + 0.3 * ramp(cand.score, MIN_ENTRY_SCORE, 85);
+  f *= scoreFactor;
+  const rugFactor = rug && rug.sizeFactor ? rug.sizeFactor : 1;
+  if (rugFactor < 1) notes.push('warning rug x' + rugFactor.toFixed(2));
+  f *= rugFactor;
+  const rel = cand.reliability === undefined ? 1 : clamp(num(cand.reliability), 0, 1);
+  if (rel < 1) {
+    f *= 0.75 + 0.25 * rel;
+    notes.push('dati incompleti x' + (0.75 + 0.25 * rel).toFixed(2));
+  }
+  if (cand.walletsVerified === false) {
+    f *= UNVERIFIED_WALLETS_SIZE_FACTOR;
+    notes.push('wallet non verificati x' + UNVERIFIED_WALLETS_SIZE_FACTOR.toFixed(2));
+  }
+  if (num(cand.ch5) > 20 || num(cand.ch1h) > 100) {
+    f *= 0.75;
+    notes.push('volatilita alta x0.75');
+  }
+  const riskBudget = eq * RISK_PER_TRADE_PCT / 100 * f;
+  let size = riskBudget / 0.3;
+  let est = estimateLossPct(cand, size);
+  for (let i = 0; i < 3; i++) {
+    size = riskBudget / (est.total / 100);
+    est = estimateLossPct(cand, size);
+  }
+  const caps = [];
+  const legacyCap = eq * SIZE_PCT;
+  if (size > legacyCap) {
+    size = legacyCap;
+    caps.push('tetto ' + Math.round(SIZE_PCT * 100) + '% equity');
+  }
+  const liqCap = cand.liqUsd * MAX_SIZE_LIQ_FRAC;
+  if (size > liqCap) {
+    size = liqCap;
+    caps.push('tetto liquidita');
+  }
+  const feeReserveUsd = worstCaseSol(false) * getSolUsd();
+  const maxAffordable = state.availableCash - feeReserveUsd;
+  if (size > maxAffordable) {
+    size = maxAffordable;
+    caps.push('cassa');
+  }
+  const expRoom = eq * MAX_EXPOSURE_PCT / 100 - exposureUsd();
+  if (size > expRoom) {
+    size = expRoom;
+    caps.push('esposizione ' + MAX_EXPOSURE_PCT + '%');
+  }
+  est = estimateLossPct(cand, Math.max(size, 0.01));
+  const riskRoom = eq * MAX_OPEN_RISK_PCT / 100 - openRiskUsd();
+  const sizeByAggRisk = riskRoom / (est.total / 100);
+  if (size > sizeByAggRisk) {
+    size = sizeByAggRisk;
+    caps.push('rischio aggregato ' + MAX_OPEN_RISK_PCT + '%');
+  }
+  if (size < MIN_TRADE_USD) {
+    state.agents.sizer = 'Rifiutato: size ' + usd(Math.max(0, size)) + ' < minimo ' + usd(MIN_TRADE_USD) + ' (il minimo non supera il budget di rischio' + (caps.length ? '; ' + caps.join(', ') : '') + ')';
+    return 0;
+  }
+  est = estimateLossPct(cand, size);
+  if (est.feePct > MAX_FEE_RATIO_PCT) {
+    state.agents.sizer = 'Rifiutato: fee di rete ' + est.feePct.toFixed(1) + '% della size > ' + MAX_FEE_RATIO_PCT + '%';
+    return 0;
+  }
+  const riskUsd = size * est.total / 100;
+  state.agents.sizer = 'Size ' + usd(size) + ' | rischio ' + usd(riskUsd) + ' (' + (riskUsd / eq * 100).toFixed(1) + '% equity, perdita stimata ' + est.total.toFixed(1) + '%)' +
+    (notes.length ? ' | ' + notes.join(', ') : '') + (caps.length ? ' | limiti: ' + caps.join(', ') : '');
+  return round(size, 2);
 }
 
 // ============================================================================
@@ -2461,6 +3937,35 @@ const ENTRY_MAX_DRIFT_DOWN_PCT = envNum('ENTRY_MAX_DRIFT_DOWN_PCT', 15);
 
 // Costo di rete di UN tentativo in SOL: fee base + priority fee + Jito tip. Gli sblocchi urgenti
 // (rug) moltiplicano priority e tip; ogni retry li aumenta ancora (RETRY_FEE_ESCALATION).
+// ---------------------------------------------------------------------------
+// MODELLO AMM (funzioni pure, usate dal paper adapter e dai test)
+// ---------------------------------------------------------------------------
+// Prodotto costante x*y = k con fee sull input: out = reserveOut * inEff / (reserveIn + inEff), inEff = in * (1 - fee)
+function cpmmOut(reserveIn, reserveOut, amountIn, feeRate) {
+  const inEff = amountIn * (1 - feeRate);
+  if (!(reserveIn > 0) || !(reserveOut > 0) || !(inEff > 0)) return 0;
+  return reserveOut * inEff / (reserveIn + inEff);
+}
+
+// Riserve di una pool dalle grandezze osservabili: liquidita USD totale (due lati) e prezzo mid.
+// Per pool NON a prodotto costante (CLMM/DLMM/sconosciute) la profondita efficace e RIDOTTA da CLMM_DEPTH_FACTOR:
+// stima prudenziale dichiarata, perche la liquidita concentrata fuori range non e eseguibile al prezzo corrente.
+function poolReserves(liqUsd, midPrice, poolKind) {
+  const liq = nonNegOrNull(liqUsd);
+  const mid = posOrNull(midPrice);
+  if (liq === null || mid === null) return null;
+  const depth = !poolKind || poolKind === 'CPMM' ? 1 : CLMM_DEPTH_FACTOR;
+  const quoteUsd = liq * depth / 2;
+  return { quoteUsd: quoteUsd, tokens: quoteUsd / mid, depth: depth };
+}
+
+// Variabile normale standard (Box-Muller) dal generatore dell adapter (deterministico se l RNG e seedato)
+function gaussFrom(rng) {
+  const u1 = Math.max(1e-12, rng());
+  const u2 = rng();
+  return Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
+}
+
 function txFeeSol(urgent, attempt) {
   if (FEE_NETWORK_USD_OVERRIDE > 0) {
     return { base: 0, priority: FEE_NETWORK_USD_OVERRIDE / getSolUsd(), tip: 0 };
@@ -2496,7 +4001,6 @@ function exitReserveSol() {
 function gasFreeSol() {
   return num(state.gas.sol) - num(state.gas.reservedSol);
 }
-
 function gasTopup(sol, why) {
   state.gas.sol = num(state.gas.sol) + sol;
   state.gas.topupSol = num(state.gas.topupSol) + sol;
@@ -2574,59 +4078,87 @@ class ExecutionAdapter {
 //  - retry automatici con fee crescenti fino a maxAttempts
 //  - quantita di token arrotondate per difetto ai decimali del token (riconciliazione esatta)
 class PaperExecutionAdapter extends ExecutionAdapter {
-  constructor(rng) {
+  constructor(rng, opts) {
     super('paper');
     this.rng = typeof rng === 'function' ? rng : Math.random;
+    this.latencyMs = opts && opts.latencyMs !== undefined ? Math.max(0, num(opts.latencyMs)) : PAPER_LATENCY_MS;
   }
 
   getMode() {
     return 'PAPER';
   }
 
+  // Preventivo. Errori di quote (NESSUN fill, nessun incasso inventato):
+  //  PREZZO_NON_VALIDO | IMPORTO_NON_VALIDO | TOKEN_ZERO | LATO_NON_VALIDO
+  //  NO_LIQUIDITY (liquidita misurata pari a 0) | INSUFFICIENT_LIQUIDITY (pool troppo piccola o recupero irrisorio)
+  //  NO_ROUTE (prezzo obsoleto o liquidita sconosciuta: non esiste una quotazione eseguibile)
   async getQuote(req) {
-    const mid = num(req.midPrice);
-    const liq = num(req.liqUsd);
+    const mid = posOrNull(req.midPrice);
     const decimals = Number.isFinite(Number(req.decimals)) ? Math.floor(Number(req.decimals)) : DEFAULT_TOKEN_DECIMALS;
     const adverse = clamp((BASE_SLIPPAGE_PCT + num(req.extraSlipPct)) / 100, 0, 0.95);
     const feeRate = FEE_SWAP_PCT / 100;
     const bps = num(req.slippageBps);
-    if (!(mid > 0)) return { ok: false, error: 'PREZZO_NON_VALIDO' };
+    const kind = req.poolKind || 'CPMM';
+    if (mid === null) return { ok: false, error: 'PREZZO_NON_VALIDO' };
+    if (req.side !== 'buy' && req.side !== 'sell') return { ok: false, error: 'LATO_NON_VALIDO' };
+    // prezzo non aggiornato: non esiste una quotazione, si rifiuta (mai un incasso a un prezzo vecchio)
+    if (req.priceAt !== undefined && req.priceAt !== null) {
+      const age = nowMs() - num(req.priceAt);
+      if (age > SELL_MAX_PRICE_AGE_MS) return { ok: false, error: 'NO_ROUTE', detail: 'PRICE_STALE ' + Math.round(age / 1000) + 's' };
+    }
+    const liq = numOrNull(req.liqUsd);
+    if (liq === null || liq < 0) return { ok: false, error: 'NO_ROUTE', detail: 'LIQUIDITA_SCONOSCIUTA' };
+    if (liq === 0) return { ok: false, error: 'NO_LIQUIDITY', detail: 'pool svuotata' };
+    if (liq < MIN_SELLABLE_LIQ_USD) return { ok: false, error: 'INSUFFICIENT_LIQUIDITY', detail: 'liquidita ' + liq.toFixed(2) + ' < ' + MIN_SELLABLE_LIQ_USD };
+    const res = poolReserves(liq, mid, kind);
+    if (!res || !(res.quoteUsd > 0)) return { ok: false, error: 'NO_ROUTE', detail: 'RISERVE_NON_VALIDE' };
 
     if (req.side === 'buy') {
       const spend = num(req.amountUsd);
       if (!(spend > 0)) return { ok: false, error: 'IMPORTO_NON_VALIDO' };
       const fee = spend * feeRate;
-      const inUsd = spend - fee;
-      const impact = liq > 0 ? IMPACT_MULT * inUsd / liq : 10;
-      const execPrice = mid * (1 + impact) * (1 + adverse);
-      const tokens = floorDec(inUsd / execPrice, decimals);
+      const inEff = spend - fee;
+      const tokensIdeal = cpmmOut(res.quoteUsd, res.tokens, inEff, 0);
+      if (!(tokensIdeal > 0)) return { ok: false, error: 'TOKEN_ZERO' };
+      const avgPrice = inEff / tokensIdeal;
+      const impact = avgPrice / mid - 1;
+      const execPrice = avgPrice * (1 + adverse);
+      const tokens = floorDec(inEff / execPrice, decimals);
       if (!(tokens > 0)) return { ok: false, error: 'TOKEN_ZERO' };
       return {
         ok: true, side: 'buy', mint: req.mint, ticker: req.ticker, decimals: decimals, urgent: !!req.urgent,
         usdIn: spend, ammFeeUsd: fee, midPrice: mid, execPrice: execPrice,
         impactPct: impact * 100, expectedSlippagePct: (execPrice / mid - 1) * 100,
-        tokensOut: tokens, minOut: tokens * (1 - bps / 10000), createdAt: Date.now()
+        tokensOut: tokens, minOut: tokens * (1 - bps / 10000), slippageBps: bps,
+        poolKind: kind, poolDepth: res.depth, volPctPerSqrtSec: req.volPctPerSqrtSec, createdAt: nowMs()
       };
     }
 
-    if (req.side === 'sell') {
-      const tokensIn = num(req.amountTokens);
-      if (!(tokensIn > 0)) return { ok: false, error: 'IMPORTO_NON_VALIDO' };
-      const valueMid = tokensIn * mid;
-      const impact = liq > 0 ? IMPACT_MULT * valueMid / liq : 10;
-      const execPrice = mid / (1 + impact) * (1 - adverse);
-      const gross = tokensIn * execPrice;
-      const net = gross - gross * feeRate;
-      return {
-        ok: true, side: 'sell', mint: req.mint, ticker: req.ticker, decimals: decimals, urgent: !!req.urgent,
-        tokensIn: tokensIn, midPrice: mid, execPrice: execPrice,
-        impactPct: (1 - 1 / (1 + impact)) * 100, expectedSlippagePct: (1 - execPrice / mid) * 100,
-        expectedNetUsd: net, minOut: net * (1 - bps / 10000), createdAt: Date.now()
-      };
+    const tokensIn = num(req.amountTokens);
+    if (!(tokensIn > 0)) return { ok: false, error: 'IMPORTO_NON_VALIDO' };
+    const outNoFee = cpmmOut(res.tokens, res.quoteUsd, tokensIn, 0);
+    const outNet = cpmmOut(res.tokens, res.quoteUsd, tokensIn, feeRate);
+    const avgPrice = outNoFee / tokensIn;
+    const grossExp = outNoFee * (1 - adverse);
+    const netExp = outNet * (1 - adverse);
+    const execPrice = grossExp / tokensIn;
+    if (!(netExp > 0) || execPrice / mid < MIN_SELL_RECOVERY) {
+      return { ok: false, error: 'INSUFFICIENT_LIQUIDITY', detail: 'recupero atteso ' + (execPrice / mid * 100).toFixed(2) + '% del mid' };
     }
-    return { ok: false, error: 'LATO_NON_VALIDO' };
+    return {
+      ok: true, side: 'sell', mint: req.mint, ticker: req.ticker, decimals: decimals, urgent: !!req.urgent,
+      tokensIn: tokensIn, midPrice: mid, execPrice: execPrice,
+      impactPct: (1 - avgPrice / mid) * 100, expectedSlippagePct: (1 - execPrice / mid) * 100,
+      usdGrossExpected: grossExp, expectedNetUsd: netExp, minOut: netExp * (1 - bps / 10000), slippageBps: bps,
+      poolKind: kind, poolDepth: res.depth, volPctPerSqrtSec: req.volPctPerSqrtSec, createdAt: nowMs()
+    };
   }
 
+  // Esecuzione con retry. Per ogni tentativo: ritardo di landing, movimento avverso del prezzo durante la latenza
+  // (random walk, solo lato sfavorevole: stima prudenziale), jitter, rischio sandwich/MEV prudenziale (limitato dalla
+  // tolleranza di slippage e da MEV_MAX_EXTRA_PCT) ed esito della transazione:
+  //  QUOTE_EXPIRED (preventivo scaduto: mai inviata, nessun costo) | EXPIRED (non atterrata, nessun costo)
+  //  REVERTED (atterrata e fallita: paga fee base + priority, mai il tip) | SLIPPAGE_EXCEEDED (minOut violato: paga fee)
   async execute(quote, opts) {
     const o = opts || {};
     const maxAttempts = Math.max(1, Math.floor(num(o.maxAttempts) || 1));
@@ -2634,14 +4166,20 @@ class PaperExecutionAdapter extends ExecutionAdapter {
     const urgent = !!(o.urgent || quote.urgent);
     const failPct = urgent ? PAPER_TX_FAIL_PCT / 3 : PAPER_TX_FAIL_PCT;
     const jitterPct = urgent ? PAPER_FILL_JITTER_PCT / 2 : PAPER_FILL_JITTER_PCT;
-    const feeRate = FEE_SWAP_PCT / 100;
+    const volPct = num(quote.volPctPerSqrtSec) > 0 ? num(quote.volPctPerSqrtSec) : PAPER_VOL_PCT_PER_SQRT_S;
+    const tolerance = num(quote.slippageBps) / 10000;
     let feeSol = 0;
     let attempts = 0;
     let lastErr = 'FALLITO';
 
     for (let a = 0; a < maxAttempts; a++) {
+      if (nowMs() - num(quote.createdAt) > QUOTE_TTL_MS) {
+        lastErr = 'QUOTE_EXPIRED';
+        break;
+      }
       attempts++;
       const fee = feeFn(urgent, a);
+      if (this.latencyMs > 0) await sleepFn(this.latencyMs);
       const roll = this.rng() * 100;
       if (roll < failPct) {
         lastErr = 'EXPIRED';
@@ -2653,10 +4191,14 @@ class PaperExecutionAdapter extends ExecutionAdapter {
         continue;
       }
       const jitter = this.rng() * jitterPct / 100;
+      const latAdv = volPct / 100 * Math.sqrt(this.latencyMs / 1000) * Math.abs(gaussFrom(this.rng));
+      let mev = 0;
+      if (this.rng() * 100 < MEV_SANDWICH_PROB_PCT) mev = Math.min(tolerance * MEV_SANDWICH_TOLERANCE_FRAC, MEV_MAX_EXTRA_PCT / 100);
+      const adv = jitter + latAdv + mev;
       const signature = 'PAPER' + crypto.randomBytes(12).toString('hex');
 
       if (quote.side === 'buy') {
-        const execPrice = quote.execPrice * (1 + jitter);
+        const execPrice = quote.execPrice * (1 + adv);
         const tokens = floorDec((quote.usdIn - quote.ammFeeUsd) / execPrice, quote.decimals);
         if (!(tokens > 0) || tokens < quote.minOut) {
           feeSol += fee.base + fee.priority;
@@ -2670,31 +4212,32 @@ class PaperExecutionAdapter extends ExecutionAdapter {
           slippagePct: (execPrice / quote.midPrice - 1) * 100,
           // slippage in USD = valore pagato al netto della fee AMM meno il valore dei token al mid (identita esatta)
           slippageUsd: (quote.usdIn - quote.ammFeeUsd) - tokens * quote.midPrice,
-          feeSol: feeSol + fee.base + fee.priority, tipSol: fee.tip, error: ''
+          feeSol: feeSol + fee.base + fee.priority, tipSol: fee.tip, mevHit: mev > 0, poolKind: quote.poolKind, error: ''
         };
       }
 
-      const execPriceS = quote.execPrice * (1 - jitter);
-      const gross = quote.tokensIn * execPriceS;
-      const ammFee = gross * feeRate;
-      const net = gross - ammFee;
+      const f = 1 - adv;
+      const gross = quote.usdGrossExpected * f;
+      const net = quote.expectedNetUsd * f;
+      const ammFee = gross - net;
       if (!(net >= quote.minOut)) {
         feeSol += fee.base + fee.priority;
         lastErr = 'SLIPPAGE_EXCEEDED';
         continue;
       }
+      const execPriceS = gross / quote.tokensIn;
       return {
         ok: true, status: 'CONFIRMED', signature: signature, attempts: attempts, side: 'sell', mint: quote.mint,
         decimals: quote.decimals, tokens: quote.tokensIn, usdGross: gross, usdNet: net, ammFeeUsd: ammFee,
         execPrice: execPriceS, midPrice: quote.midPrice, impactPct: quote.impactPct,
         slippagePct: (1 - execPriceS / quote.midPrice) * 100,
         slippageUsd: quote.tokensIn * quote.midPrice - gross,
-        feeSol: feeSol + fee.base + fee.priority, tipSol: fee.tip, error: ''
+        feeSol: feeSol + fee.base + fee.priority, tipSol: fee.tip, mevHit: mev > 0, poolKind: quote.poolKind, error: ''
       };
     }
 
     return {
-      ok: false, status: lastErr === 'EXPIRED' ? 'EXPIRED' : 'FAILED', signature: '', attempts: attempts, side: quote.side,
+      ok: false, status: lastErr === 'EXPIRED' || lastErr === 'QUOTE_EXPIRED' ? 'EXPIRED' : 'FAILED', signature: '', attempts: attempts, side: quote.side,
       mint: quote.mint, decimals: quote.decimals, tokens: 0, usdGross: 0, usdNet: 0, ammFeeUsd: 0, execPrice: 0,
       midPrice: quote.midPrice, impactPct: 0, slippagePct: 0, slippageUsd: 0, feeSol: feeSol, tipSol: 0, error: lastErr
     };
@@ -2784,6 +4327,22 @@ async function executeBuy(c, sizeUsd, meta, sid) {
   if (orderLocks.has(c.mint)) return null;
   orderLocks.add(c.mint);
   try {
+    if (sessionChanged(sid)) return null;
+    // 0) ordine duplicato e blocchi globali (kill switch, pausa, hard floor, blackout dei dati di mercato)
+    if (state.openPositions.some(function (p) { return p.mint === c.mint; })) {
+      rejectExec('EXEC', c, 'ordine duplicato: posizione gia aperta su questo mint');
+      return null;
+    }
+    const blocked = entryBlockReason();
+    if (blocked) {
+      rejectExec('EXEC', c, 'ingresso vietato: ' + blocked);
+      return null;
+    }
+    const sigAge = nowMs() - num(c.signalAt || nowMs());
+    if (sigAge > ENTRY_MAX_SIGNAL_AGE_MS) {
+      rejectExec('EXEC', c, 'segnale vecchio di ' + Math.round(sigAge / 1000) + 's (> ' + Math.round(ENTRY_MAX_SIGNAL_AGE_MS / 1000) + 's)');
+      return null;
+    }
     // 1) gas: ingresso nel caso peggiore + rent ATA + riserva per le uscite
     const needSol = worstCaseSol(false) + ATA_RENT_SOL + exitReserveSol();
     if (!ensureGasFor(needSol, false)) {
@@ -2799,46 +4358,76 @@ async function executeBuy(c, sizeUsd, meta, sid) {
       rejectExec('SIZE', c, 'cassa ' + usd(state.availableCash) + ' insufficiente');
       return null;
     }
-    // 3) prezzo fresco: il segnale ha qualche secondo, si rifiuta l ingresso se il prezzo e corso via
-    let mid = c.priceUsd;
-    try {
-      const fresh = await jupiterPrices([c.mint]);
-      const px = fresh.get(c.mint);
-      if (px > 0) {
-        const drift = (px / c.priceUsd - 1) * 100;
-        if (drift > ENTRY_MAX_DRIFT_UP_PCT) {
-          rejectExec('EXEC', c, 'prezzo +' + drift.toFixed(1) + '% dal segnale (> ' + ENTRY_MAX_DRIFT_UP_PCT + '%): inseguimento rifiutato');
-          return null;
-        }
-        if (drift < -ENTRY_MAX_DRIFT_DOWN_PCT) {
-          rejectExec('EXEC', c, 'prezzo ' + drift.toFixed(1) + '% dal segnale (< -' + ENTRY_MAX_DRIFT_DOWN_PCT + '%): momentum perso');
-          return null;
-        }
-        mid = px;
-      }
-    } catch (err) {
-      mid = c.priceUsd;
+    // 3) prezzo FRESCO e VERIFICATO: se non e verificabile l ingresso e RIFIUTATO (mai un dato vecchio)
+    const fp = await freshEntryPrice(c);
+    if (sessionChanged(sid)) return null;
+    if (!fp.ok) {
+      rejectExec('EXEC', c, 'prezzo fresco non verificabile (' + fp.reason + '): ingresso rifiutato');
+      return null;
     }
-    if (state.sessionId !== sid) return null;
+    const mid = fp.price;
+    const sigPrice = posOrNull(c.priceUsd);
+    if (sigPrice === null) {
+      rejectExec('EXEC', c, 'prezzo del segnale non valido');
+      return null;
+    }
+    const drift = (mid / sigPrice - 1) * 100;
+    if (drift > ENTRY_MAX_DRIFT_UP_PCT) {
+      rejectExec('EXEC', c, 'prezzo +' + drift.toFixed(1) + '% dal segnale (> ' + ENTRY_MAX_DRIFT_UP_PCT + '%): inseguimento rifiutato');
+      return null;
+    }
+    if (drift < -ENTRY_MAX_DRIFT_DOWN_PCT) {
+      rejectExec('EXEC', c, 'prezzo ' + drift.toFixed(1) + '% dal segnale (< -' + ENTRY_MAX_DRIFT_DOWN_PCT + '%): momentum perso');
+      return null;
+    }
+    // liquidita FRESCA della pool del segnale (se letta): si usa per la quote e come liquidita d ingresso
+    let liqEntry = nonNegOrNull(c.liqUsd);
+    if (fp.dsLiq !== null) {
+      if (fp.dsLiq < MIN_LIQ_USD) {
+        rejectExec('EXEC', c, 'liquidita fresca ' + usd(fp.dsLiq, 0) + ' sotto il minimo ' + usd(MIN_LIQ_USD, 0));
+        return null;
+      }
+      if (liqEntry !== null && fp.dsLiq < liqEntry * 0.7) {
+        rejectExec('EXEC', c, 'liquidita calata da ' + usd(liqEntry, 0) + ' a ' + usd(fp.dsLiq, 0) + ' dal segnale');
+        return null;
+      }
+      liqEntry = fp.dsLiq;
+    }
+    if (liqEntry === null || !(liqEntry > 0)) {
+      rejectExec('EXEC', c, 'liquidita della pool non verificabile');
+      return null;
+    }
+    if (sessionChanged(sid)) return null;
     if (state.openPositions.length + Math.max(0, entriesInFlight - 1) >= MAX_POSITIONS) return null;
 
     // 4) quote
+    const ch5 = Number(c.ch5);
     const quote = await adapter.getQuote({
-      side: 'buy', mint: c.mint, ticker: c.ticker, amountUsd: size, midPrice: mid, liqUsd: c.liqUsd,
-      decimals: DEFAULT_TOKEN_DECIMALS, slippageBps: ENTRY_SLIPPAGE_BPS, urgent: false
+      side: 'buy', mint: c.mint, ticker: c.ticker, amountUsd: size, midPrice: mid, liqUsd: liqEntry,
+      decimals: DEFAULT_TOKEN_DECIMALS, slippageBps: ENTRY_SLIPPAGE_BPS, urgent: false, poolKind: c.poolKind,
+      volPctPerSqrtSec: Number.isFinite(ch5) ? Math.max(0.05, Math.abs(ch5) / Math.sqrt(300)) : undefined
     });
     if (!quote.ok) {
-      rejectExec('EXEC', c, 'quote rifiutata (' + quote.error + ')');
+      rejectExec('EXEC', c, 'quote rifiutata (' + quote.error + (quote.detail ? ': ' + quote.detail : '') + ')');
       return null;
     }
     if (quote.impactPct > MAX_ENTRY_IMPACT_PCT) {
       rejectExec('EXEC', c, 'price impact ' + quote.impactPct.toFixed(2) + '% > ' + MAX_ENTRY_IMPACT_PCT + '%');
       return null;
     }
+    if (quote.expectedSlippagePct > MAX_ENTRY_SLIPPAGE_PCT) {
+      rejectExec('EXEC', c, 'slippage atteso ' + quote.expectedSlippagePct.toFixed(2) + '% > ' + MAX_ENTRY_SLIPPAGE_PCT + '%');
+      return null;
+    }
+    const maxPrice = sigPrice * (1 + ENTRY_MAX_DRIFT_UP_PCT / 100) * (1 + MAX_ENTRY_SLIPPAGE_PCT / 100);
+    if (quote.execPrice > maxPrice) {
+      rejectExec('EXEC', c, 'prezzo di esecuzione atteso oltre il massimo accettabile');
+      return null;
+    }
 
     // 5) esecuzione (con retry e fee crescenti)
     const fill = await adapter.execute(quote, { maxAttempts: EXEC_MAX_ATTEMPTS, urgent: false, feeFn: txFeeSol });
-    if (state.sessionId !== sid) {
+    if (sessionChanged(sid)) {
       addLog('SYSTEM Ordine ' + c.ticker + ' scartato: sessione cambiata durante l esecuzione');
       return null;
     }
@@ -2853,8 +4442,8 @@ async function executeBuy(c, sizeUsd, meta, sid) {
       rejectExec('EXEC', c, 'riconciliazione fallita: token ' + fill.tokens + ' < minOut ' + quote.minOut);
       return null;
     }
-    const opened = applyBuyFill(c, fill, meta, mid);
-    await reconcileTokens(opened.mint, opened.tokens, opened.decimals, opened.tokensBought);
+    const opened = applyBuyFill(c, fill, meta, mid, { liqUsd: liqEntry, priceSource: fp.source, priceAt: fp.at, divergencePct: fp.divergencePct });
+    await reconcileTokens(opened.mint, opened.tokens, opened.decimals, opened.tokensBought, sid);
     return opened;
   } finally {
     orderLocks.delete(c.mint);
@@ -2863,9 +4452,11 @@ async function executeBuy(c, sizeUsd, meta, sid) {
 
 // Riconciliazione dei token con il saldo dell adapter (in paper coincide per costruzione; in live
 // intercetta qualunque scarto tra quantita attese e quantita reali del wallet)
-async function reconcileTokens(mint, expected, decimals, tokensBought) {
+async function reconcileTokens(mint, expected, decimals, tokensBought, sid) {
   try {
     const bal = await adapter.getBalances([mint]);
+    // la sessione puo essere cambiata durante l await: il nuovo stato non va MAI toccato da un ordine della vecchia sessione
+    if (sessionChanged(sid)) return;
     const have = num(bal && bal.tokens ? bal.tokens[mint] : 0);
     const tol = Math.max(1 / Math.pow(10, decimals), num(tokensBought) * 1e-9);
     if (Math.abs(have - expected) > tol) {
@@ -2873,13 +4464,103 @@ async function reconcileTokens(mint, expected, decimals, tokensBought) {
       addLog('SYSTEM RECONCILE token ' + String(mint).slice(0, 6) + ': wallet ' + have + ' contro stato ' + expected);
     }
   } catch (err) {
+    if (sessionChanged(sid)) return;
     addLog('SYSTEM RECONCILE saldo non leggibile (' + (err && err.message ? err.message : 'errore') + ')');
   }
 }
 
+// true se la sessione e cambiata rispetto a quella con cui e partita un operazione asincrona
+function sessionChanged(sid) {
+  return sid !== undefined && state.sessionId !== sid;
+}
+
+// Attesa breve (a passi, indipendente dall orologio) che un ordine in corso sullo stesso mint termini
+async function waitForLock(mint, maxMs) {
+  const steps = Math.max(1, Math.floor(maxMs / 50));
+  for (let i = 0; i < steps; i++) {
+    if (!orderLocks.has(mint)) return true;
+    await sleepFn(50);
+  }
+  return !orderLocks.has(mint);
+}
+
+// Esito di una vendita impossibile (NO_LIQUIDITY / NO_ROUTE / INSUFFICIENT_LIQUIDITY): NESSUN fill, NESSUN incasso.
+// La posizione resta aperta; dopo UNSELLABLE_AFTER_FAILS fallimenti (subito per liquidita zero) e marcata NON LIQUIDABILE
+// e valutata a $0. La perdita per impossibilita di vendere e tenuta distinta dalle perdite di mercato.
+function noteSellFailure(pos, code, detail) {
+  const now = nowMs();
+  pos.lastSellError = code;
+  pos.sellFailures = num(pos.sellFailures) + 1;
+  const hard = code === 'NO_LIQUIDITY';
+  if (pos.sellState !== 'UNSELLABLE' && (hard || pos.sellFailures >= UNSELLABLE_AFTER_FAILS)) {
+    pos.sellState = 'UNSELLABLE';
+    pos.unsellableSince = now;
+    state.stats.unsellableEvents = num(state.stats.unsellableEvents) + 1;
+    revalue(pos);
+    addLog('EXEC ' + pos.ticker + ' NON LIQUIDABILE (' + code + (detail ? ': ' + detail : '') + '): nessuna vendita simulata, valore marcato a $0');
+    sendTelegramMessage('POSIZIONE NON LIQUIDABILE ' + pos.ticker + NL + 'Causa: ' + code + (detail ? ' (' + detail + ')' : '') + NL +
+      'Nessun fill inventato: la posizione resta aperta, valore marcato a $0, si riprova a ogni tick.');
+    auditLog('unsellable', { ticker: pos.ticker, mint: pos.mint, code: code, detail: detail || '' });
+  } else if (now - num(pos.lastSellLogAt) >= 60000) {
+    pos.lastSellLogAt = now;
+    addLog('EXEC Vendita ' + pos.ticker + ' impossibile (' + code + (detail ? ': ' + detail : '') + '), tentativo ' + pos.sellFailures);
+  }
+  return { ok: false, closed: false, error: code, detail: detail || '', unsellable: pos.sellState === 'UNSELLABLE', retryable: false };
+}
+
+// Chiusura contabile di una posizione NON LIQUIDABILE per troppo tempo: nessun incasso, nessun prezzo inventato.
+// La perdita e il costo residuo mai recuperato (distinta dalle perdite di mercato: state.writeOffLossPaid).
+function writeOffPosition(pos, why) {
+  const idx = state.openPositions.indexOf(pos);
+  if (idx < 0) return false;
+  const now = nowMs();
+  const lostBasis = Math.max(0, num(pos.costBasisRemaining));
+  const tradeNet = pos.realizedPartialUsd - pos.outlayUsd;
+  const tradePct = pos.sizeUsd > 0 ? tradeNet / pos.sizeUsd * 100 : 0;
+  // il rent dell ATA con token dentro non e recuperabile; la riserva gas si libera
+  state.gas.rentLockedSol = Math.max(0, num(state.gas.rentLockedSol) - num(pos.rentSol));
+  state.gas.spentSol = num(state.gas.spentSol) + num(pos.rentSol);
+  state.gas.reservedSol = Math.max(0, num(state.gas.reservedSol) - num(pos.gasReserveSol));
+  state.writeOffLossPaid = num(state.writeOffLossPaid) + lostBasis;
+  const st = state.stats;
+  st.closed++;
+  st.realizedPnl += tradeNet;
+  st.sumPct = num(st.sumPct) + tradePct;
+  st.writeOffs = num(st.writeOffs) + 1;
+  if (tradeNet >= 0) {
+    st.wins++;
+    st.grossProfit = num(st.grossProfit) + tradeNet;
+    st.consecutiveLosses = 0;
+  } else {
+    st.losses++;
+    st.grossLoss = num(st.grossLoss) - tradeNet;
+    st.consecutiveLosses++;
+    if (st.consecutiveLosses > num(st.maxConsecutiveLosses)) st.maxConsecutiveLosses = st.consecutiveLosses;
+  }
+  const rec = {
+    at: now, ticker: pos.ticker, mint: pos.mint, net: round(tradeNet, 4), pnlPct: round(tradePct, 2),
+    peakMult: round(pos.peakMult, 2), heldMin: round((now - pos.openedAt) / 60000, 1), score: pos.entryScore,
+    reason: 'WRITE-OFF non liquidabile: ' + why, writeOff: true, unsellable: true, lostBasis: round(lostBasis, 4)
+  };
+  state.closedTrades.unshift(rec);
+  if (state.closedTrades.length > CLOSED_MAX) state.closedTrades.length = CLOSED_MAX;
+  if (!st.worstTrade || tradeNet < num(st.worstTrade.net)) st.worstTrade = { ticker: pos.ticker, net: round(tradeNet, 4) };
+  state.openPositions.splice(idx, 1);
+  posRt.delete(pos.id);
+  setMintCooldown(pos.mint, 'RUG WRITE-OFF');
+  addLog('WRITE-OFF ' + pos.ticker + ' perdita ' + usd(lostBasis, 3) + ' (' + why + '): nessun incasso, nessun prezzo inventato');
+  sendTelegramMessage('WRITE-OFF ' + pos.ticker + ' [PAPER]' + NL + 'Perdita per posizione non liquidabile: ' + usd(lostBasis, 3) + NL + 'Motivo: ' + why + NL + 'Nessun fill simulato.');
+  auditLog('write-off', { ticker: pos.ticker, mint: pos.mint, lostBasis: round(lostBasis, 4), why: why });
+  recordEquityPoint(true);
+  saveState();
+  return true;
+}
+
 // Unico punto in cui un ingresso modifica cassa, gas, fee e crea la posizione
-function applyBuyFill(c, fill, meta, mid) {
-  const now = Date.now();
+function applyBuyFill(c, fill, meta, mid, extra) {
+  const ex = extra || {};
+  const now = nowMs();
+  const entryLiq = ex.liqUsd !== undefined && ex.liqUsd !== null ? ex.liqUsd : c.liqUsd;
   const gasUsd = chargeGas(fill.feeSol, fill.tipSol);
   const sizeUsd = fill.usdGross;
   const fees = fill.ammFeeUsd + gasUsd;
@@ -2921,11 +4602,21 @@ function applyBuyFill(c, fill, meta, mid) {
     feesUsd: fees,
     slippageUsd: fill.slippageUsd,
     entrySlippagePct: fill.slippagePct,
-    entryLiqUsd: c.liqUsd,
-    liqUsd: c.liqUsd,
+    entryLiqUsd: entryLiq,
+    liqUsd: entryLiq,
+    liqKnown: true,
     lastLiqAt: now,
-    lastPriceAt: now,
-    priceSource: 'dexscreener',
+    lastPriceAt: ex.priceAt ? ex.priceAt : now,
+    priceSource: ex.priceSource || 'dexscreener',
+    entryPriceDivergencePct: ex.divergencePct === undefined ? null : ex.divergencePct,
+    pairAddress: c.pairAddress || '',
+    quoteMint: c.quoteMint || '',
+    poolKind: c.poolKind || 'CPMM',
+    dexId: c.dexId || c.dex || '',
+    sellState: 'OK',
+    unsellableSince: 0,
+    sellFailures: 0,
+    lastSellError: '',
     tp1: false,
     tp2: false,
     tp3: false,
@@ -2960,50 +4651,68 @@ function applyBuyFill(c, fill, meta, mid) {
 // opts = { urgent, extraSlipPct, flag }. Ritorna { ok, closed }.
 async function executeSell(pos, pctOfOriginal, reason, opts, sid) {
   const o = opts || {};
-  if (state.openPositions.indexOf(pos) < 0 || !(pos.tokens > 0)) return { ok: false, closed: false };
-  if (orderLocks.has(pos.mint)) return { ok: false, closed: false };
+  if (state.openPositions.indexOf(pos) < 0 || !(pos.tokens > 0)) return { ok: false, closed: false, error: 'NO_POSITION' };
+  // idempotenza: un obiettivo (tp1/tp2/tp3) gia eseguito non si ripete
+  if (o.flag && pos[o.flag] === true) return { ok: false, closed: false, error: 'DUPLICATE' };
+  const urgent = !!o.urgent;
+  // NO-BID: per definizione NON esiste una quotazione. Vendere a un ultimo prezzo noto con uno sconto inventato significherebbe
+  // simulare un fill che il mercato non offre: la posizione risulta non liquidabile e si riprova a ogni tick.
+  if (o.code === 'NOBID') return noteSellFailure(pos, 'NO_ROUTE', 'NO-BID: nessuna quotazione eseguibile');
+  if (orderLocks.has(pos.mint)) {
+    // un ordine NON urgente cede il passo; uno URGENTE attende la fine dell ordine in corso invece di essere scartato
+    if (!urgent) return { ok: false, closed: false, error: 'LOCKED' };
+    const free = await waitForLock(pos.mint, 3000);
+    if (!free || sessionChanged(sid) || state.openPositions.indexOf(pos) < 0 || !(pos.tokens > 0)) return { ok: false, closed: false, error: 'LOCKED' };
+  }
   orderLocks.add(pos.mint);
   try {
-    const urgent = !!o.urgent;
     // quantita: percentuale dei token ORIGINALI (nessuna deriva da arrotondamenti ripetuti);
     // se la vendita copre il residuo, o lascia solo polvere, si chiude tutto
     let tokensToSell = floorDec(pos.tokensBought * pctOfOriginal / 100, pos.decimals);
     const dust = Math.max(1 / Math.pow(10, pos.decimals), pos.tokensBought * 1e-6);
     const closing = pctOfOriginal >= num(pos.remainingPct) - 0.0001 || tokensToSell >= pos.tokens - dust;
     if (closing || tokensToSell > pos.tokens) tokensToSell = pos.tokens;
-    if (!(tokensToSell > 0)) return { ok: false, closed: false };
+    if (!(tokensToSell > 0)) return { ok: false, closed: false, error: 'IMPORTO_NON_VALIDO' };
 
     // gas: una uscita deve sempre poter essere pagata (ricarica forzata se serve)
     if (num(state.gas.sol) < worstCaseSol(urgent)) gasTopup(Math.max(GAS_TOPUP_SOL, worstCaseSol(urgent)), 'forzata per una uscita');
 
-    // liquidita REALE se gia misurata (anche 0 = pool svuotata); solo senza alcuna misura si usa quella d ingresso
-    const liqRef = pos.lastLiqAt > 0 ? Math.max(0, num(pos.liqUsd)) : pos.entryLiqUsd;
+    // liquidita REALE se gia misurata (anche 0 = pool svuotata); solo senza alcuna misura si usa quella d ingresso (stima)
+    const measured = pos.liqUsd !== null && pos.liqUsd !== undefined && num(pos.lastLiqAt) > 0;
+    const liqRef = measured ? Math.max(0, num(pos.liqUsd)) : (num(pos.entryLiqUsd) > 0 ? num(pos.entryLiqUsd) : null);
     const quote = await adapter.getQuote({
       side: 'sell', mint: pos.mint, ticker: pos.ticker, amountTokens: tokensToSell, midPrice: pos.currentPrice,
       liqUsd: liqRef, decimals: pos.decimals, slippageBps: urgent ? URGENT_SLIPPAGE_BPS : EXIT_SLIPPAGE_BPS,
-      urgent: urgent, extraSlipPct: o.extraSlipPct
+      urgent: urgent, extraSlipPct: o.extraSlipPct, priceAt: pos.lastPriceAt, poolKind: pos.poolKind
     });
-    if (!quote.ok) {
-      addLog('SYSTEM Quote di vendita ' + pos.ticker + ' rifiutata (' + quote.error + ')');
-      return { ok: false, closed: false };
-    }
+    if (sessionChanged(sid) || state.openPositions.indexOf(pos) < 0) return { ok: false, closed: false, error: 'SESSION' };
+    if (!quote.ok) return noteSellFailure(pos, quote.error, quote.detail || '');
+
     const fill = await adapter.execute(quote, { maxAttempts: EXEC_MAX_ATTEMPTS, urgent: urgent, feeFn: txFeeSol });
-    if (sid !== undefined && state.sessionId !== sid) return { ok: false, closed: false };
-    if (state.openPositions.indexOf(pos) < 0) return { ok: false, closed: false };
+    if (sessionChanged(sid)) return { ok: false, closed: false, error: 'SESSION' };
+    if (state.openPositions.indexOf(pos) < 0) return { ok: false, closed: false, error: 'NO_POSITION' };
     if (!fill.ok) {
+      // guasto transitorio (tx scaduta/fallita): costo delle fee imputato, si riprova; NON e impossibilita di vendere
       chargeFailedExit(pos, fill);
+      pos.lastSellError = 'RETRYABLE_FAILURE';
       addLog('EXEC Vendita ' + pos.ticker + ' ' + fill.status + ' dopo ' + fill.attempts + ' tentativi (' + fill.error + '), riprovo al prossimo tick');
-      return { ok: false, closed: false };
+      return { ok: false, closed: false, error: 'RETRYABLE_FAILURE', status: fill.status, retryable: true };
     }
     // riconciliazione: i token venduti devono coincidere con quelli richiesti
     if (Math.abs(fill.tokens - tokensToSell) > Math.max(1e-9, tokensToSell * 1e-9)) {
       chargeFailedExit(pos, fill);
       addLog('SYSTEM Riconciliazione vendita ' + pos.ticker + ' fallita: venduti ' + fill.tokens + ' invece di ' + tokensToSell);
-      return { ok: false, closed: false };
+      return { ok: false, closed: false, error: 'RECONCILE' };
     }
     fill.closing = closing;
+    const wasUnsellable = pos.sellState === 'UNSELLABLE';
+    pos.sellState = 'OK';
+    pos.sellFailures = 0;
+    pos.unsellableSince = 0;
+    pos.lastSellError = '';
+    if (wasUnsellable) addLog('EXEC ' + pos.ticker + ' venduta dopo uno stato non liquidabile');
     const closed = applySellFill(pos, fill, reason, o);
-    await reconcileTokens(pos.mint, closed ? 0 : pos.tokens, pos.decimals, pos.tokensBought);
+    await reconcileTokens(pos.mint, closed ? 0 : pos.tokens, pos.decimals, pos.tokensBought, sid);
     return { ok: true, closed: closed };
   } finally {
     orderLocks.delete(pos.mint);
@@ -3072,9 +4781,9 @@ function applySellFill(pos, fill, reason, o) {
     if (st.consecutiveLosses > num(st.maxConsecutiveLosses)) st.maxConsecutiveLosses = st.consecutiveLosses;
   }
 
-  const heldMin = round((Date.now() - pos.openedAt) / 60000, 1);
+  const heldMin = round((nowMs() - pos.openedAt) / 60000, 1);
   const record = {
-    at: Date.now(),
+    at: nowMs(),
     ticker: pos.ticker,
     mint: pos.mint,
     net: round(tradeNet, 3),
@@ -3129,8 +4838,27 @@ function kIndex(liq, price) {
   return liq > 0 && price > 0 ? liq / Math.sqrt(price) : 0;
 }
 
+// Indice k = liquidita / radice del prezzo: invariante SOLO in un pool a prodotto costante (CPMM).
+// Per pool CLMM/DLMM/sconosciuti il segnale NON e disponibile (0). Con quote SOL si usano le grandezze
+// espresse in SOL, cosi il movimento di SOL/USD non altera l indice.
+function kIndexFor(pos, liq, price) {
+  const kind = pos && pos.poolKind ? pos.poolKind : 'CPMM';
+  if (kind !== 'CPMM') return 0;
+  const l = posOrNull(liq);
+  const p = posOrNull(price);
+  if (l === null || p === null) return 0;
+  if (pos && pos.quoteMint === SOL_MINT) {
+    const su = getSolUsd();
+    if (su > 0) return (l / su) / Math.sqrt(p / su);
+  }
+  return kIndex(l, p);
+}
+
 function newRuntime(pos) {
-  const k = kIndex(num(pos.liqUsd) || num(pos.entryLiqUsd), num(pos.currentPrice) || num(pos.entryPrice));
+  // la liquidita misurata pari a 0 NON viene sostituita con quella d ingresso (k = 0: nessuna baseline inventata)
+  const liqNow = nonNegOrNull(pos.liqUsd);
+  const px = posOrNull(pos.currentPrice) !== null ? num(pos.currentPrice) : num(pos.entryPrice);
+  const k = liqNow !== null ? kIndexFor(pos, liqNow, px) : kIndexFor(pos, num(pos.entryLiqUsd), num(pos.entryPrice));
   return {
     hist: [],
     spike: null,
@@ -3143,15 +4871,77 @@ function newRuntime(pos) {
     drainHits: 0,
     drainRatio: 1,
     alertUntil: 0,
+    outageSince: 0,
     // v3.1.0: istante dell ultimo aggiornamento di peakMult (parte dall apertura): serve al time stop intelligente
-    lastPeakAt: num(pos.openedAt) || Date.now()
+    lastPeakAt: num(pos.openedAt) || nowMs()
   };
+}
+
+// Fotografia serializzabile delle protezioni: un riavvio NON deve azzerare una condizione di rischio gia attivata
+function snapshotRuntime(rt) {
+  return {
+    v: 1,
+    hist: rt.hist.slice(-RT_PERSIST_HIST),
+    spike: rt.spike || null,
+    missSince: num(rt.missSince),
+    kHist: rt.kHist.slice(-12),
+    kPrev: num(rt.kPrev),
+    drainHits: num(rt.drainHits),
+    drainRatio: num(rt.drainRatio) || 1,
+    alertUntil: num(rt.alertUntil),
+    outageSince: num(rt.outageSince),
+    lastPeakAt: num(rt.lastPeakAt)
+  };
+}
+
+function restoreRuntime(pos) {
+  const rt = newRuntime(pos);
+  const sn = pos && pos.rtSnap;
+  if (!sn || typeof sn !== 'object' || sn.v !== 1) return rt;
+  if (Array.isArray(sn.hist)) {
+    const h = [];
+    for (let i = 0; i < sn.hist.length && h.length < RT_PERSIST_HIST; i++) {
+      const e = sn.hist[i] || {};
+      const t = numOrNull(e.t);
+      const p = posOrNull(e.p);
+      if (t !== null && p !== null) h.push({ t: t, p: p });
+    }
+    rt.hist = h;
+  }
+  if (sn.spike && posOrNull(sn.spike.price) !== null && numOrNull(sn.spike.t) !== null) rt.spike = { price: sn.spike.price, t: sn.spike.t };
+  rt.missSince = Math.max(0, num(sn.missSince));
+  if (Array.isArray(sn.kHist)) {
+    const kh = [];
+    for (let j = 0; j < sn.kHist.length; j++) {
+      const kv = posOrNull(sn.kHist[j]);
+      if (kv !== null) kh.push(kv);
+    }
+    if (kh.length > 0) rt.kHist = kh.slice(-12);
+  }
+  const kp = posOrNull(sn.kPrev);
+  if (kp !== null) rt.kPrev = kp;
+  rt.drainHits = Math.max(0, Math.floor(num(sn.drainHits)));
+  const dr = posOrNull(sn.drainRatio);
+  rt.drainRatio = dr !== null ? dr : 1;
+  rt.alertUntil = Math.max(0, num(sn.alertUntil));
+  rt.outageSince = Math.max(0, num(sn.outageSince));
+  const lp = posOrNull(sn.lastPeakAt);
+  if (lp !== null) rt.lastPeakAt = lp;
+  return rt;
+}
+
+function snapshotAllRuntimes() {
+  for (let i = 0; i < state.openPositions.length; i++) {
+    const pos = state.openPositions[i];
+    const rt = posRt.get(pos.id);
+    if (rt) pos.rtSnap = snapshotRuntime(rt);
+  }
 }
 
 function getRt(pos) {
   let rt = posRt.get(pos.id);
   if (!rt) {
-    rt = newRuntime(pos);
+    rt = restoreRuntime(pos);
     posRt.set(pos.id, rt);
   }
   return rt;
@@ -3159,19 +4949,28 @@ function getRt(pos) {
 
 // Applica il dato di mercato del tick a una posizione: prezzo (con filtro anti-spike rialzista),
 // liquidita (indice k), storico per il flash crash e assenza di quotazione (no-bid).
-function ingestTick(pos, d, now, sources) {
+function ingestTick(pos, d, now, sources, opts) {
   const rt = getRt(pos);
+  const globalOutage = !!(opts && opts.globalOutage);
   rt.fresh = false;
   rt.tickDropPct = 0;
   rt.flashDropPct = 0;
   const peakBefore = num(pos.peakMult);
   if (!d) {
-    if (!rt.missSince) rt.missSince = now;
+    // assenza di quotazione. Durante un BLACKOUT GLOBALE non parte l orologio NO-BID (non e un evento del token):
+    // si registra l inizio del blackout e la posizione resta con prezzo non aggiornato (marcatura prudente).
+    if (globalOutage) {
+      rt.missSince = 0;
+      if (!rt.outageSince) rt.outageSince = now;
+    } else if (!rt.missSince) {
+      rt.missSince = now;
+    }
     revalue(pos);
     if (num(pos.peakMult) > peakBefore) rt.lastPeakAt = now;
     return;
   }
   rt.missSince = 0;
+  rt.outageSince = 0;
   const prev = pos.currentPrice;
   const gapMs = pos.lastPriceAt > 0 ? now - pos.lastPriceAt : 0;
   const price = d.price;
@@ -3195,6 +4994,7 @@ function ingestTick(pos, d, now, sources) {
     if (prev > 0 && price < prev && gapMs <= 30000) rt.tickDropPct = (1 - price / prev) * 100;
     pos.currentPrice = price;
     pos.priceSource = d.source;
+    pos.dataQuality = d.quality || 'OK';
     pos.lastPriceAt = now;
     rt.fresh = true;
     rt.hist.push({ t: now, p: price });
@@ -3207,9 +5007,11 @@ function ingestTick(pos, d, now, sources) {
   }
   sources[d.source] = 1;
 
-  // Liquidita: indice k = liq / sqrt(prezzo), costante in un pool a prodotto costante
-  if (d.liq !== null && d.liq !== undefined && d.liq >= 0) {
-    const k = kIndex(d.liq, pos.currentPrice);
+  // Liquidita della POOL monitorata. Indice k = liq / sqrt(prezzo): costante solo in un pool CPMM (vedi kIndexFor);
+  // per CLMM/DLMM/sconosciuti il segnale di drain e non disponibile, restano i controlli su liquidita assoluta e relativa.
+  const dLiq = d.liq === null || d.liq === undefined ? null : nonNegOrNull(d.liq);
+  if (dLiq !== null) {
+    const k = kIndexFor(pos, dLiq, pos.currentPrice);
     if (k > 0 && rt.kHist.length > 0) {
       let kPeak = 0;
       for (let i = 0; i < rt.kHist.length; i++) if (rt.kHist[i] > kPeak) kPeak = rt.kHist[i];
@@ -3224,8 +5026,20 @@ function ingestTick(pos, d, now, sources) {
       if (rt.kHist.length > 12) rt.kHist.shift();
       rt.kPrev = k;
     }
-    pos.liqUsd = d.liq;
+    pos.liqUsd = dLiq;
+    pos.liqKnown = true;
     pos.lastLiqAt = now;
+    if (d.liqSource) pos.liqSource = d.liqSource;
+    if (d.pairAddress && !pos.pairAddress) pos.pairAddress = d.pairAddress;
+  }
+
+  // una posizione marcata NON LIQUIDABILE torna normale solo con prezzo accettato e liquidita misurata sufficiente
+  if (pos.sellState === 'UNSELLABLE' && accepted && dLiq !== null && dLiq >= MIN_SELLABLE_LIQ_USD) {
+    pos.sellState = 'OK';
+    pos.sellFailures = 0;
+    pos.unsellableSince = 0;
+    pos.lastSellError = '';
+    addLog('EXEC ' + pos.ticker + ' di nuovo liquidabile (liquidita ' + usd(dLiq, 0) + ')');
   }
 
   if (rt.drainHits >= 1 || rt.flashDropPct >= 20 || rt.tickDropPct >= 20 || rt.missSince > 0) {
@@ -3238,7 +5052,9 @@ function ingestTick(pos, d, now, sources) {
 
 // Ritorna null oppure { code, reason } se la posizione va chiusa subito (uscita urgente)
 function detectEmergency(pos, rt, now, globalOutage) {
-  if (pos.lastLiqAt > 0 && now - pos.lastLiqAt <= LIQ_STALE_MS) {
+  // liquidita: vale SOLO se misurata (null = mai misurata) e fresca. Zero e un dato reale: pool svuotata.
+  const liqFresh = pos.liqUsd !== null && pos.liqUsd !== undefined && pos.lastLiqAt > 0 && now - pos.lastLiqAt <= LIQ_STALE_MS;
+  if (liqFresh) {
     const crashedAbs = pos.liqUsd < LIQ_CRASH_ABS_USD;
     const crashedRel = pos.entryLiqUsd > 0 && pos.liqUsd < pos.entryLiqUsd * (1 - LIQ_CRASH_DROP);
     if (crashedAbs || crashedRel) {
@@ -3269,6 +5085,86 @@ function detectEmergency(pos, rt, now, globalOutage) {
 
 // Tier del trailing dai flag persistenti: a ogni scaglione la frazione del picco scende
 // (trailing piu largo) ma il floor sale.
+// RECUPERO NETTO e BREAK-EVEN NETTO di una posizione.
+//  - recoveredUsd = incassi parziali NETTI (gia al netto di fee AMM, slippage e fee di rete) accumulati con TP1/TP2
+//  - capitalAtRiskUsd = parte dell esborso totale (size + fee di ingresso) NON ancora recuperata
+//  - freeRoll = true solo se gli incassi netti coprono l intero esborso (TP1 a 1,75x NON lo garantisce automaticamente)
+//  - mult/mid = prezzo (relativo/assoluto) al quale vendere TUTTO il residuo recupererebbe l esborso residuo, includendo
+//    fee AMM, price impact della pool (modello a prodotto costante, profondita ridotta per CLMM), slippage base e fee di rete
+//    di uscita. Se la pool non potra mai restituire l importo, feasible = false.
+function netBreakEven(pos, liqOverride) {
+  const outlay = num(pos.outlayUsd);
+  const recovered = num(pos.realizedPartialUsd);
+  const res = {
+    feasible: false, mid: null, mult: null, requiredUsd: 0, recoveredUsd: recovered,
+    recoveredPct: outlay > 0 ? recovered / outlay * 100 : 0, capitalAtRiskUsd: Math.max(0, outlay - recovered), freeRoll: outlay > 0 && recovered >= outlay
+  };
+  const a = num(pos.tokens);
+  if (!(a > 0) || !(num(pos.entryPrice) > 0)) return res;
+  const liqRaw = liqOverride !== undefined ? liqOverride : (pos.liqUsd !== null && pos.liqUsd !== undefined ? pos.liqUsd : num(pos.entryLiqUsd));
+  const liq = numOrNull(liqRaw);
+  if (liq === null || liq <= 0) return res;
+  const depth = pos.poolKind && pos.poolKind !== 'CPMM' ? CLMM_DEPTH_FACTOR : 1;
+  const Q = liq * depth / 2;
+  const fee = FEE_SWAP_PCT / 100;
+  const adv = clamp(BASE_SLIPPAGE_PCT / 100, 0, 0.95);
+  const gasUsd = txFeeTotalSol(false, 0) * getSolUsd();
+  const target = Math.max(0, outlay - recovered) + gasUsd;
+  res.requiredUsd = target;
+  const denom = (1 - adv) * Q - target;
+  if (!(denom > 0)) return res;
+  const v = target * Q / denom;
+  const mid = v / (a * (1 - fee));
+  res.feasible = true;
+  res.mid = mid;
+  res.mult = mid / pos.entryPrice;
+  return res;
+}
+
+// volatilita realizzata dai tick recenti (% per minuto, stima con tick ogni ~5s); null se i dati sono insufficienti
+function tickVolPct(rt) {
+  const h = rt && rt.hist ? rt.hist : [];
+  if (h.length < 6) return null;
+  const rets = [];
+  for (let i = 1; i < h.length; i++) {
+    if (h[i - 1].p > 0) rets.push(h[i].p / h[i - 1].p - 1);
+  }
+  if (rets.length < 5) return null;
+  let m = 0;
+  for (let i = 0; i < rets.length; i++) m += rets[i];
+  m /= rets.length;
+  let v = 0;
+  for (let i = 0; i < rets.length; i++) v += (rets[i] - m) * (rets[i] - m);
+  v /= Math.max(1, rets.length - 1);
+  return Math.sqrt(v) * Math.sqrt(12) * 100;
+}
+
+// Protezione anticipata del capitale PRIMA di TP1. Varianti (EX.earlyMode), tutte disattivate di default:
+//  fixed      = dopo un rialzo di earlyTriggerPct% lo stop sale al break-even NETTO (+ margine)
+//  dynamic_be = si arma quando il picco supera il break-even netto con margine doppio (soglia derivata dai costi reali)
+//  vol_trail  = trailing anticipato: stop a picco x (1 - K x volatilita), attivo oltre +10%
+// La superiorita di una variante NON e dimostrata: serve il confronto su dati storici (vedi backtest/).
+function earlyProtectStop(pos, rt) {
+  if (EX.earlyMode === 'off') return null;
+  const be = netBreakEven(pos);
+  const margin = 1 + EX.earlyMarginPct / 100;
+  if (EX.earlyMode === 'fixed') {
+    if (!be.feasible || pos.peakMult < 1 + EX.earlyTriggerPct / 100) return null;
+    return { stop: be.mult * margin, label: 'fissa +' + EX.earlyTriggerPct + '% -> BE netto', be: be.mult };
+  }
+  if (EX.earlyMode === 'dynamic_be') {
+    if (!be.feasible || pos.peakMult < be.mult * (1 + 2 * EX.earlyMarginPct / 100) + 0.05) return null;
+    return { stop: be.mult * margin, label: 'BE dinamico', be: be.mult };
+  }
+  if (EX.earlyMode === 'vol_trail') {
+    const sig = tickVolPct(rt);
+    if (sig === null || pos.peakMult < 1.10) return null;
+    const gap = clamp(EX.earlyVolK * sig / 100, 0.05, 0.30);
+    return { stop: pos.peakMult * (1 - gap), label: 'trailing vol ' + (gap * 100).toFixed(0) + '%', be: be.feasible ? be.mult : null };
+  }
+  return null;
+}
+
 function trailTier(pos) {
   if (pos.tp3) return { n: 3, frac: TRAIL3_FRAC, floor: TRAIL3_FLOOR };
   if (pos.tp2) return { n: 2, frac: TRAIL2_FRAC, floor: TRAIL2_FLOOR };
@@ -3284,25 +5180,46 @@ function trailTier(pos) {
 function evaluateExits(pos, priceFresh, now, emergency, rtOpt) {
   const intents = [];
   if (emergency) {
-    intents.push({ pct: 100, reason: emergency.reason, urgent: true, extraSlipPct: RUG_EXTRA_SLIPPAGE_PCT, flag: null, kind: 'RUG' });
+    intents.push({ pct: 100, reason: emergency.reason, urgent: true, extraSlipPct: RUG_EXTRA_SLIPPAGE_PCT, flag: null, kind: 'RUG', code: emergency.code });
     return intents;
   }
   if (!priceFresh) return intents;
   const ageMin = (now - pos.openedAt) / 60000;
 
   // 1) Stop loss secco (uscita urgente: il prezzo sta scendendo)
-  if (pos.mult <= STOP_LOSS_MULT) {
-    intents.push({ pct: 100, reason: 'STOP LOSS -' + Math.round((1 - STOP_LOSS_MULT) * 100) + '%', urgent: true, extraSlipPct: 0, flag: null, kind: 'SL' });
+  if (pos.mult <= EX.stopLoss) {
+    intents.push({ pct: 100, reason: 'STOP LOSS -' + Math.round((1 - EX.stopLoss) * 100) + '%', urgent: true, extraSlipPct: 0, flag: null, kind: 'SL' });
     return intents;
   }
-  // 2) Trailing a scaglioni dopo TP1 (T1 72%/1.05x, T2 65%/2.20x, T3 55%/4.50x)
+  // 1b) Protezione anticipata del capitale (varianti sperimentali, default off): prima di TP1
+  if (!pos.tp1 && EX.earlyMode !== 'off') {
+    const prot = earlyProtectStop(pos, rtOpt || posRt.get(pos.id) || null);
+    if (prot && pos.mult <= prot.stop) {
+      intents.push({
+        pct: 100, reason: 'PROTEZIONE CAPITALE ' + prot.label + ' ' + prot.stop.toFixed(2) + 'x (picco ' + pos.peakMult.toFixed(2) + 'x)',
+        urgent: false, extraSlipPct: 0, flag: null, kind: 'PROTECT'
+      });
+      return intents;
+    }
+  }
+  // 2) Trailing a scaglioni dopo TP1. Il floor e il MAGGIORE tra il floor lordo del tier e il break-even NETTO reale
+  // (fee AMM, impact, slippage, fee di rete): un TP1 che non ha recuperato tutto l esborso non e un free-roll.
   if (pos.tp1) {
     const t = trailTier(pos);
-    const trailStop = Math.max(t.floor, pos.peakMult * t.frac);
+    let floorEff = t.floor;
+    let floorTxt = '';
+    if (EX.netBeFloor) {
+      const be = netBreakEven(pos);
+      if (be.feasible && be.mult > floorEff && be.mult < pos.mult) {
+        floorEff = be.mult;
+        floorTxt = ' [BE netto]';
+      }
+    }
+    const trailStop = Math.max(floorEff, pos.peakMult * t.frac);
     if (pos.mult <= trailStop) {
       intents.push({
         pct: 100,
-        reason: 'TRAILING STOP T' + t.n + ' ' + trailStop.toFixed(2) + 'x (picco ' + pos.peakMult.toFixed(2) + 'x)',
+        reason: 'TRAILING STOP T' + t.n + ' ' + trailStop.toFixed(2) + 'x' + floorTxt + ' (picco ' + pos.peakMult.toFixed(2) + 'x)',
         urgent: false, extraSlipPct: 0, flag: null, kind: 'TRAIL'
       });
       return intents;
@@ -3311,28 +5228,27 @@ function evaluateExits(pos, priceFresh, now, emergency, rtOpt) {
   // 3) Take profit scalari, in sequenza anche se il prezzo salta piu soglie insieme
   let tp1Done = pos.tp1;
   let tp2Done = pos.tp2;
-  if (!tp1Done && pos.mult >= TP1_MULT) {
-    intents.push({ pct: TP1_PCT, reason: 'TP1 ' + TP1_MULT.toFixed(1) + 'x', urgent: false, extraSlipPct: 0, flag: 'tp1', kind: 'TP' });
+  if (!tp1Done && pos.mult >= EX.tp1Mult) {
+    intents.push({ pct: EX.tp1Pct, reason: 'TP1 ' + EX.tp1Mult.toFixed(1) + 'x', urgent: false, extraSlipPct: 0, flag: 'tp1', kind: 'TP' });
     tp1Done = true;
   }
-  if (!tp2Done && tp1Done && pos.mult >= TP2_MULT) {
-    intents.push({ pct: TP2_PCT, reason: 'TP2 ' + TP2_MULT.toFixed(1) + 'x', urgent: false, extraSlipPct: 0, flag: 'tp2', kind: 'TP' });
+  if (!tp2Done && tp1Done && pos.mult >= EX.tp2Mult) {
+    intents.push({ pct: EX.tp2Pct, reason: 'TP2 ' + EX.tp2Mult.toFixed(1) + 'x', urgent: false, extraSlipPct: 0, flag: 'tp2', kind: 'TP' });
     tp2Done = true;
   }
   // TP3: nessuna vendita. Il residuo corre libero con trailing T3, senza tetto massimo
-  if (!pos.tp3 && tp2Done && pos.mult >= TP3_MULT) {
+  if (!pos.tp3 && tp2Done && pos.mult >= EX.tp3Mult) {
     intents.push({ pct: 0, reason: 'MOONBAG', urgent: false, extraSlipPct: 0, flag: 'tp3', kind: 'FLAG' });
   }
-  // 4) Time stop intelligente: dopo TIME_STOP_MIN minuti sotto TIME_STOP_MULT senza TP1 libera lo slot, MA solo se
-  // il prezzo non e in pareggio o sopra (mult < TIME_STOP_HOLD_MULT) e il picco non e stato aggiornato di recente
-  // (rt.lastPeakAt): un token che fa ancora massimi relativi non viene liquidato nella fase di accumulo.
-  if (intents.length === 0 && ageMin >= TIME_STOP_MIN && pos.mult < TIME_STOP_MULT && !pos.tp1) {
+  // 4) Time stop intelligente: dopo timeStopMin minuti sotto timeStopMult senza TP1 libera lo slot, MA solo se
+  // il prezzo non e in pareggio o sopra e il picco non e stato aggiornato di recente (rt.lastPeakAt)
+  if (intents.length === 0 && ageMin >= EX.timeStopMin && pos.mult < EX.timeStopMult && !pos.tp1) {
     const rtTs = rtOpt || posRt.get(pos.id) || null;
     const lastPeakAt = rtTs && num(rtTs.lastPeakAt) > 0 ? num(rtTs.lastPeakAt) : num(pos.openedAt);
-    const holdByMult = pos.mult >= TIME_STOP_HOLD_MULT;
+    const holdByMult = pos.mult >= EX.timeStopHoldMult;
     const holdByPeak = now - lastPeakAt < TIME_STOP_PEAK_FRESH_MS;
     if (!holdByMult && !holdByPeak) {
-      intents.push({ pct: 100, reason: 'TIME STOP ' + TIME_STOP_MIN + 'm', urgent: false, extraSlipPct: 0, flag: null, kind: 'TIME' });
+      intents.push({ pct: 100, reason: 'TIME STOP ' + EX.timeStopMin + 'm', urgent: false, extraSlipPct: 0, flag: null, kind: 'TIME' });
     }
   }
   return intents;
@@ -3363,7 +5279,7 @@ async function runExitIntents(pos, intents, sid) {
       if (it.flag) applyFlag(pos, it.flag);
       continue;
     }
-    const res = await executeSell(pos, it.pct, it.reason, { urgent: it.urgent, extraSlipPct: it.extraSlipPct, flag: it.flag, rug: it.kind === 'RUG' }, sid);
+    const res = await executeSell(pos, it.pct, it.reason, { urgent: it.urgent, extraSlipPct: it.extraSlipPct, flag: it.flag, rug: it.kind === 'RUG', code: it.code }, sid);
     if (!res.ok || res.closed) return;
   }
 }
@@ -3376,13 +5292,30 @@ let isScannerRunning = false;
 let shuttingDown = false;
 let lastBooksCheckAt = 0;
 
+// Registro dei reset della baseline giornaliera (ogni reset e tracciato e finisce nell audit trail)
+function logBaselineReset(reason, fromEq, toEq, by) {
+  if (!state.baselineLog) state.baselineLog = [];
+  state.baselineLog.unshift({ t: nowMs(), reason: reason, from: round(num(fromEq), 4), to: round(num(toEq), 4), by: by || 'sistema' });
+  if (state.baselineLog.length > 50) state.baselineLog.length = 50;
+  auditLog('baseline-reset', { reason: reason, from: round(num(fromEq), 4), to: round(num(toEq), 4), by: by || 'sistema' });
+}
+
+function setPause(code, reason) {
+  state.status = 'PAUSED';
+  state.pauseCode = code;
+  state.pauseReason = reason;
+  auditLog('pause', { code: code, reason: reason });
+}
+
 function checkDrawdown() {
-  const now = Date.now();
+  const now = nowMs();
   const eq = calcTotalEquity();
   if (eq > state.peakEquity) state.peakEquity = eq;
 
-  // Baseline giornaliera: si rinnova ogni 24h (il rollover NON riattiva mai il bot)
+  // Baseline giornaliera: si rinnova SOLO con il passare del tempo (24h) e ogni reset e registrato.
+  // Ne /riprendi ne il rollover riattivano il bot; /riprendi non azzera MAI il drawdown giornaliero.
   if (!(num(state.dayStartEquity) > 0) || now - num(state.dayStartAt) >= DAY_MS) {
+    logBaselineReset(num(state.dayStartEquity) > 0 ? 'rollover 24h' : 'inizializzazione', state.dayStartEquity, eq, 'sistema');
     state.dayStartEquity = eq;
     state.dayStartAt = now;
   }
@@ -3391,8 +5324,7 @@ function checkDrawdown() {
   const floorUsd = state.startEquity * HARD_FLOOR_PCT / 100;
   if (!state.hardHalt && eq < floorUsd) {
     state.hardHalt = true;
-    state.status = 'PAUSED';
-    state.pauseReason = 'HARD FLOOR: equity ' + usd(eq) + ' < ' + usd(floorUsd) + ' (' + HARD_FLOOR_PCT + '% di ' + usd(state.startEquity) + ')';
+    setPause('HARD_FLOOR', 'HARD FLOOR: equity ' + usd(eq) + ' < ' + usd(floorUsd) + ' (' + HARD_FLOOR_PCT + '% di ' + usd(state.startEquity) + ')');
     addLog('SYSTEM Bot in PAUSA DEFINITIVA: ' + state.pauseReason);
     sendTelegramMessage('HARD FLOOR RAGGIUNTO' + NL + state.pauseReason + NL +
       'Pausa definitiva: nuovi ingressi bloccati, le posizioni aperte restano monitorate. Solo /reset ripristina il bot.');
@@ -3400,21 +5332,73 @@ function checkDrawdown() {
     return;
   }
 
-  // Livello 1 - DAILY DRAWDOWN: pausa manuale, si riprende solo con /riprendi
+  // Livello 1 - DAILY DRAWDOWN: pausa manuale, si riprende solo con /riprendi quando il limite non e piu violato
   const ddDay = state.dayStartEquity > 0 ? (eq - state.dayStartEquity) / state.dayStartEquity * 100 : 0;
   if (state.status === 'ACTIVE' && ddDay <= -DAILY_DD_PCT) {
-    state.status = 'PAUSED';
-    state.pauseReason = 'Daily drawdown ' + ddDay.toFixed(1) + '% (limite -' + DAILY_DD_PCT + '%, base ' + usd(state.dayStartEquity) + ')';
+    setPause('DAILY_DD', 'Daily drawdown ' + ddDay.toFixed(1) + '% (limite -' + DAILY_DD_PCT + '%, base ' + usd(state.dayStartEquity) + ')');
     addLog('SYSTEM Bot messo in PAUSA: ' + state.pauseReason);
     sendTelegramMessage('STOP DAILY DRAWDOWN' + NL + state.pauseReason + NL +
-      'Nuovi ingressi sospesi, le posizioni restano monitorate. Riprendi manualmente con /riprendi.');
+      'Nuovi ingressi sospesi, le posizioni restano monitorate. /riprendi funziona solo dopo il rinnovo della baseline (24h) o se il limite non e piu violato.');
     saveState();
+    return;
   }
+
+  // Serie di perdite consecutive: pausa dopo CONSEC_LOSS_PAUSE perdite (dalla base impostata dall ultimo /riprendi)
+  if (CONSEC_LOSS_PAUSE > 0 && state.status === 'ACTIVE') {
+    const base = Math.min(num(state.lossStreakBase), num(state.stats.consecutiveLosses));
+    if (num(state.stats.consecutiveLosses) - base >= CONSEC_LOSS_PAUSE) {
+      setPause('LOSS_STREAK', num(state.stats.consecutiveLosses) + ' perdite consecutive (limite ' + CONSEC_LOSS_PAUSE + ')');
+      state.pausedAt = now;
+      addLog('SYSTEM Bot messo in PAUSA: ' + state.pauseReason);
+      sendTelegramMessage('PAUSA PER SERIE DI PERDITE' + NL + state.pauseReason + NL + 'Riprendi con /riprendi dopo aver rivisto la strategia (attesa minima ' + Math.round(LOSS_STREAK_COOLDOWN_MS / 60000) + ' min).');
+      saveState();
+    }
+  }
+}
+
+// /riprendi: NON modifica la baseline giornaliera. Rifiuta se il blocco e definitivo, se il kill switch e attivo o se il
+// limite che ha causato la pausa e ancora violato. Ogni esito e nell audit trail.
+function resumeBot(by) {
+  const now = nowMs();
+  const who = by || 'sconosciuto';
+  if (state.hardHalt) {
+    auditLog('resume-refused', { by: who, why: 'hard floor' });
+    return { ok: false, message: 'Blocco definitivo (HARD FLOOR): solo /reset puo ripristinare il bot.' };
+  }
+  if (state.killSwitch) {
+    auditLog('resume-refused', { by: who, why: 'kill switch' });
+    return { ok: false, message: 'Kill switch attivo: usa /unkill per disattivarlo, poi /riprendi.' };
+  }
+  if (state.status === 'ACTIVE') return { ok: true, message: 'Il bot e gia attivo.' };
+  const eq = calcTotalEquity();
+  if (state.pauseCode === 'DAILY_DD') {
+    const ddDay = state.dayStartEquity > 0 ? (eq - state.dayStartEquity) / state.dayStartEquity * 100 : 0;
+    if (ddDay <= -DAILY_DD_PCT) {
+      const waitMin = Math.max(0, Math.ceil((num(state.dayStartAt) + DAY_MS - now) / 60000));
+      auditLog('resume-refused', { by: who, why: 'daily drawdown ancora violato', ddDay: round(ddDay, 2), waitMin: waitMin });
+      return { ok: false, message: 'Daily drawdown ancora violato (' + ddDay.toFixed(1) + '%, limite -' + DAILY_DD_PCT + '%). La baseline giornaliera si rinnova tra ' + waitMin + ' min: /riprendi non la azzera.' };
+    }
+  }
+  if (state.pauseCode === 'LOSS_STREAK') {
+    const left = num(state.pausedAt) + LOSS_STREAK_COOLDOWN_MS - now;
+    if (left > 0) {
+      auditLog('resume-refused', { by: who, why: 'attesa dopo serie di perdite', leftMs: left });
+      return { ok: false, message: 'Pausa per serie di perdite: attendi ancora ' + Math.ceil(left / 60000) + ' min prima di riprendere.' };
+    }
+    state.lossStreakBase = num(state.stats.consecutiveLosses);
+  }
+  const prev = state.pauseReason;
+  state.status = 'ACTIVE';
+  state.pauseReason = '';
+  state.pauseCode = '';
+  auditLog('resume', { by: who, previousReason: prev, equity: round(eq, 4), baseline: round(num(state.dayStartEquity), 4) });
+  saveState();
+  return { ok: true, message: 'Bot riattivato. La baseline giornaliera NON e stata modificata (' + usd(state.dayStartEquity) + ').' };
 }
 
 // Controllo periodico della contabilita: cassa attesa dai registri contro cassa reale
 function booksHealthCheck() {
-  const now = Date.now();
+  const now = nowMs();
   if (now - lastBooksCheckAt < 10 * 60 * 1000) return;
   lastBooksCheckAt = now;
   const b = reconcileBooks();
@@ -3423,28 +5407,35 @@ function booksHealthCheck() {
 
 async function monitorPositions(sid) {
   const mints = state.openPositions.map(function (p) { return p.mint; });
-  const now0 = Date.now();
+  const pairsByMint = {};
+  const now0 = nowMs();
   let alert = false;
   for (let i = 0; i < state.openPositions.length; i++) {
-    const r0 = posRt.get(state.openPositions[i].id);
+    const p0 = state.openPositions[i];
+    // si monitora SEMPRE la pool dell ingresso (indirizzo salvato nella posizione)
+    if (p0.pairAddress) pairsByMint[p0.mint] = p0.pairAddress;
+    const r0 = posRt.get(p0.id);
     if (r0 && r0.alertUntil > now0) alert = true;
   }
-  const data = await fetchMonitorData(mints, alert);
-  if (state.sessionId !== sid) return;
+  const data = await fetchMonitorData(mints, alert, pairsByMint);
+  if (sessionChanged(sid)) return;
 
-  const now = Date.now();
+  const now = nowMs();
   const tradesBefore = state.stats.closed;
   const openBefore = state.openPositions.length;
   const sources = {};
-  const globalOutage = data.size === 0;
+  // blackout GLOBALE dei provider (non e l assenza di quotazione di un solo token): vedi assessMarketHealth
+  const health = assessMarketHealth(data, now);
+  const globalOutage = health.globalOutage;
 
   // 1) fase sincrona: dati -> prezzi -> intenti (nessun await, stato sempre coerente)
   const snapshot = state.openPositions.slice();
   const plans = [];
   for (let i = 0; i < snapshot.length; i++) {
     const pos = snapshot[i];
-    ingestTick(pos, data.get(pos.mint), now, sources);
+    ingestTick(pos, data.get(pos.mint), now, sources, { globalOutage: globalOutage });
     const rt = getRt(pos);
+    pos.dataState = positionDataState(pos, rt, now, globalOutage);
     const emergency = detectEmergency(pos, rt, now, globalOutage);
     const intents = evaluateExits(pos, rt.fresh, now, emergency, rt);
     if (intents.length > 0) plans.push({ pos: pos, intents: intents });
@@ -3452,10 +5443,21 @@ async function monitorPositions(sid) {
 
   // 2) fase di esecuzione: ordini in sequenza, con revalidazione dopo ogni await
   for (let j = 0; j < plans.length; j++) {
-    if (state.sessionId !== sid) return;
+    if (sessionChanged(sid)) return;
     await runExitIntents(plans[j].pos, plans[j].intents, sid);
   }
-  if (state.sessionId !== sid) return;
+  if (sessionChanged(sid)) return;
+
+  // 3) posizioni NON LIQUIDABILI da troppo tempo: chiusura contabile senza fill (perdita distinta dalle perdite di mercato)
+  if (UNSELLABLE_WRITEOFF_MIN > 0) {
+    const open = state.openPositions.slice();
+    for (let k = 0; k < open.length; k++) {
+      const p = open[k];
+      if (p.sellState === 'UNSELLABLE' && num(p.unsellableSince) > 0 && now - p.unsellableSince >= UNSELLABLE_WRITEOFF_MIN * 60000) {
+        writeOffPosition(p, 'non liquidabile da ' + Math.round((now - p.unsellableSince) / 60000) + ' min (' + (p.lastSellError || 'n/d') + ')');
+      }
+    }
+  }
 
   const srcText = Object.keys(sources).join('+') || 'nessun prezzo';
   let alertCount = 0;
@@ -3463,7 +5465,8 @@ async function monitorPositions(sid) {
     const r1 = posRt.get(state.openPositions[a].id);
     if (r1 && r1.alertUntil > now) alertCount++;
   }
-  state.agents.executor = 'Monitor ' + state.openPositions.length + ' posizioni | prezzi: ' + srcText + (alertCount > 0 ? ' | ALERT rug ' + alertCount : '');
+  state.agents.executor = 'Monitor ' + state.openPositions.length + ' posizioni | prezzi: ' + srcText + (alertCount > 0 ? ' | ALERT rug ' + alertCount : '') +
+    (globalOutage ? ' | BLACKOUT DATI' : '');
   checkDrawdown();
   recordEquityPoint(state.stats.closed !== tradesBefore || state.openPositions.length !== openBefore);
   gasCheckLow();
@@ -3471,7 +5474,7 @@ async function monitorPositions(sid) {
 }
 
 async function monitorTick() {
-  if (shuttingDown || isMonitorRunning) return;
+  if (shuttingDown || isMonitorRunning || instanceStandby) return;
   if (state.openPositions.length === 0) return;
   isMonitorRunning = true;
   try {
@@ -3487,7 +5490,7 @@ async function monitorTick() {
 // LOOP LENTO: TOKEN SCANNER (ogni 25s, solo se ACTIVE e con slot liberi)
 // ============================================================================
 async function scannerTick() {
-  if (shuttingDown || isScannerRunning) return;
+  if (shuttingDown || isScannerRunning || instanceStandby) return;
   if (state.status !== 'ACTIVE') return;
   if (state.openPositions.length + entriesInFlight >= MAX_POSITIONS) {
     state.agents.scanner = 'Slot pieni (' + state.openPositions.length + '/' + MAX_POSITIONS + ') - Monitoraggio';
@@ -3497,26 +5500,38 @@ async function scannerTick() {
   const sid = state.sessionId;
   try {
     await refreshSolPriceIfStale();
-    if (state.sessionId !== sid) return;
+    if (sessionChanged(sid)) return;
+    // salute dei dati di mercato: senza posizioni il monitor non gira, quindi si usa una sonda leggera (solo Jupiter/SOL)
+    if (state.openPositions.length === 0) {
+      const probe = await fetchMonitorData([], false, {});
+      if (sessionChanged(sid)) return;
+      assessMarketHealth(probe, nowMs(), { idle: true });
+    }
+    const blocked = entryBlockReason();
+    if (blocked) {
+      state.agents.scanner = 'Ingressi sospesi: ' + blocked;
+      return;
+    }
     const scan = await runScannerAgent();
-    if (state.sessionId !== sid) return;
+    if (sessionChanged(sid)) return;
     const candidates = scan.candidates;
     let rugChecks = 0;
     for (let i = 0; i < candidates.length; i++) {
       const cand = candidates[i];
-      if (shuttingDown || state.sessionId !== sid) break;
+      if (shuttingDown || sessionChanged(sid)) break;
       if (state.status !== 'ACTIVE' || state.openPositions.length + entriesInFlight >= MAX_POSITIONS) break;
       if (state.openPositions.some(function (p) { return p.mint === cand.mint; })) continue;
-      if (isMintBanned(cand.mint, Date.now())) continue;
+      if (isMintBanned(cand.mint, nowMs())) continue;
 
       const cached = rugCache.get(cand.mint);
-      if (!(cached && cached.until > Date.now())) {
+      if (!(cached && cached.until > nowMs())) {
         if (rugChecks >= MAX_RUGCHECKS_PER_SCAN) break;
         rugChecks++;
       }
       const rug = await runRugCheckAgent(cand);
-      if (state.sessionId !== sid || state.status !== 'ACTIVE' || state.openPositions.length + entriesInFlight >= MAX_POSITIONS) break;
+      if (sessionChanged(sid) || state.status !== 'ACTIVE' || state.openPositions.length + entriesInFlight >= MAX_POSITIONS) break;
       if (!rug.pass) continue;
+      stageBySource(cand.mint, 'rugPass');
 
       const sizeUsd = runSizerAgent(cand, rug);
       if (sizeUsd <= 0) {
@@ -3525,12 +5540,13 @@ async function scannerTick() {
       }
       entriesInFlight++;
       try {
-        await executeBuy(cand, sizeUsd, rug, sid);
+        const opened = await executeBuy(cand, sizeUsd, rug, sid);
+        if (opened && !sessionChanged(sid)) stageBySource(cand.mint, 'entries');
       } finally {
         entriesInFlight--;
       }
     }
-    if (state.sessionId !== sid) return;
+    if (sessionChanged(sid)) return;
     checkDrawdown();
     recordEquityPoint(false);
     booksHealthCheck();
@@ -3641,49 +5657,167 @@ function queryParam(url, name) {
   return '';
 }
 
+// confronto a tempo costante senza rivelare la lunghezza: si confrontano gli hash SHA-256
 function safeEqual(a, b) {
-  const x = Buffer.from(String(a));
-  const y = Buffer.from(String(b));
-  return x.length === y.length && crypto.timingSafeEqual(x, y);
+  const x = crypto.createHash('sha256').update(String(a)).digest();
+  const y = crypto.createHash('sha256').update(String(b)).digest();
+  return crypto.timingSafeEqual(x, y);
+}
+
+// ---- v3.2.0: sicurezza API (fail-closed) ----
+const ALLOW_INSECURE_DASHBOARD = envBool('ALLOW_INSECURE_DASHBOARD', false);
+const ALLOW_QUERY_TOKEN = envBool('ALLOW_QUERY_TOKEN', false);
+const CORS_ORIGINS = envStr('CORS_ORIGINS').split(',').map(function (x) { return x.trim(); }).filter(function (x) { return x.length > 0; });
+const TRUST_PROXY = envBool('TRUST_PROXY', !!process.env.RENDER);
+const API_RATE_LIMIT_PER_MIN = Math.max(10, Math.floor(envNum('API_RATE_LIMIT_PER_MIN', 180)));
+const AUTH_FAIL_LIMIT = 8;
+const AUTH_FAIL_WINDOW_MS = 60000;
+const AUTH_LOCK_MS = 5 * 60000;
+const RESET_COOLDOWN_MS = Math.max(0, envNum('RESET_COOLDOWN_S', 15)) * 1000;
+const SECURITY_HEADERS = { 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'X-Frame-Options': 'DENY' };
+const HTML_CSP = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+const authFails = new Map();
+const apiHits = new Map();
+let resetInFlight = false;
+let lastResetAt = 0;
+
+function clientIp(req) {
+  if (TRUST_PROXY) {
+    const xf = String((req.headers && req.headers['x-forwarded-for']) || '').split(',')[0].trim();
+    if (xf) return xf.slice(0, 64);
+  }
+  return String((req.socket && req.socket.remoteAddress) || 'unknown').slice(0, 64);
+}
+
+function prune(map, now) {
+  if (map.size < 500) return;
+  map.forEach(function (v, k) {
+    const arr = Array.isArray(v) ? v : (v.stamps || []);
+    if ((arr.length === 0 || now - arr[arr.length - 1] > 10 * 60000) && !(v.lockedUntil > now)) map.delete(k);
+  });
+}
+
+// limite di richieste per IP sull API (finestra mobile di 60s)
+function apiRateLimited(ip, now) {
+  let arr = apiHits.get(ip);
+  if (!arr) {
+    arr = [];
+    apiHits.set(ip, arr);
+  }
+  while (arr.length > 0 && now - arr[0] > 60000) arr.shift();
+  arr.push(now);
+  prune(apiHits, now);
+  return arr.length > API_RATE_LIMIT_PER_MIN;
+}
+
+function recordAuthFail(ip, now) {
+  let f = authFails.get(ip);
+  if (!f) {
+    f = { stamps: [], lockedUntil: 0 };
+    authFails.set(ip, f);
+  }
+  while (f.stamps.length > 0 && now - f.stamps[0] > AUTH_FAIL_WINDOW_MS) f.stamps.shift();
+  f.stamps.push(now);
+  if (f.stamps.length >= AUTH_FAIL_LIMIT) {
+    f.lockedUntil = now + AUTH_LOCK_MS;
+    f.stamps = [];
+    auditLog('auth-lockout', { ip: ip, minutes: AUTH_LOCK_MS / 60000 });
+  }
+  prune(authFails, now);
+}
+
+// Decisione di autenticazione. FAIL-CLOSED: senza DASHBOARD_TOKEN le API sono bloccate (503), salvo ALLOW_INSECURE_DASHBOARD=1
+// (solo sviluppo locale). Il token si legge dall header Authorization: Bearer; nella query string solo con ALLOW_QUERY_TOKEN=1.
+// Un token ASSENTE non conta come tentativo fallito (la dashboard non bloccata dal proprio polling); un token errato si.
+function authDecision(req) {
+  const ip = clientIp(req);
+  const now = nowMs();
+  const f = authFails.get(ip);
+  if (f && f.lockedUntil > now) {
+    return { ok: false, status: 429, error: 'Troppi tentativi non validi: riprova piu tardi.', retryAfterS: Math.ceil((f.lockedUntil - now) / 1000) };
+  }
+  if (!DASHBOARD_TOKEN) {
+    if (ALLOW_INSECURE_DASHBOARD) return { ok: true, insecure: true };
+    return { ok: false, status: 503, code: 'AUTH_NOT_CONFIGURED', error: 'Autenticazione non configurata: imposta la variabile DASHBOARD_TOKEN (solo in sviluppo locale ALLOW_INSECURE_DASHBOARD=1).' };
+  }
+  const authHeader = String(req.headers['authorization'] || '');
+  let token = authHeader.indexOf('Bearer ') === 0 ? authHeader.slice(7).trim() : '';
+  if (!token && ALLOW_QUERY_TOKEN) token = queryParam(req.url, 'token');
+  if (token && safeEqual(token, DASHBOARD_TOKEN)) {
+    authFails.delete(ip);
+    return { ok: true };
+  }
+  if (token) recordAuthFail(ip, now);
+  return { ok: false, status: 401, error: 'Non autorizzato: token non valido o mancante.' };
 }
 
 function checkAuth(req) {
-  if (!DASHBOARD_TOKEN) return true;
-  const authHeader = String(req.headers['authorization'] || '');
-  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-  return safeEqual(token, DASHBOARD_TOKEN) || safeEqual(queryParam(req.url, 'token'), DASHBOARD_TOKEN);
+  return authDecision(req).ok;
 }
 
-function corsHeaders(extra) {
-  return Object.assign({
-    'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Methods': 'GET, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization',
-    'Cache-Control': 'no-store'
-  }, extra || {});
+// CORS: nessuna intestazione di default (stessa origine). Solo origini elencate in CORS_ORIGINS; '*' solo se scritto esplicitamente.
+function corsHeadersFor(req) {
+  const h = {};
+  const origin = String((req && req.headers && req.headers['origin']) || '');
+  if (origin && (CORS_ORIGINS.indexOf(origin) >= 0 || CORS_ORIGINS.indexOf('*') >= 0)) {
+    h['Access-Control-Allow-Origin'] = CORS_ORIGINS.indexOf('*') >= 0 ? '*' : origin;
+    h['Vary'] = 'Origin';
+    h['Access-Control-Allow-Methods'] = 'GET, POST, OPTIONS';
+    h['Access-Control-Allow-Headers'] = 'Content-Type, Authorization';
+  }
+  return h;
 }
 
-function sendJson(res, statusCode, payload, cors) {
-  const headers = { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' };
-  res.writeHead(statusCode, cors ? corsHeaders(headers) : headers);
+// sendJson(res, status, payload, req?, extra?): req serve solo per le intestazioni CORS
+function sendJson(res, statusCode, payload, req, extra) {
+  const headers = Object.assign({ 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }, SECURITY_HEADERS, req && typeof req === 'object' ? corsHeadersFor(req) : {}, extra || {});
+  res.writeHead(statusCode, headers);
   res.end(JSON.stringify(payload));
 }
 
-function networkSnapshot() {
-  const out = {};
-  const keys = Object.keys(netStats);
-  const now = Date.now();
-  for (let i = 0; i < keys.length; i++) {
-    const s = netStats[keys[i]];
-    out[keys[i]] = {
-      calls: s.calls,
-      ok: s.ok,
-      err: s.err,
-      rl429: s.rl,
-      cooldownMs: Math.max(0, (s.until || 0) - now)
-    };
-  }
+
+// Posizione per l API: tutti i campi originali (nomi, tipi, significato) piu campi di liquidabilita e recupero NETTO.
+// Lo snapshot interno del runtime (rtSnap) non viene esposto.
+function publicPosition(p) {
+  const now = nowMs();
+  const out = Object.assign({}, p);
+  delete out.rtSnap;
+  const be = netBreakEven(p);
+  const age = priceAgeMs(p, now);
+  const rt = posRt.get(p.id);
+  out.priceAgeMs = Number.isFinite(age) ? Math.round(age) : null;
+  out.priceStale = isPriceStale(p, now);
+  out.liquidatable = p.sellState !== 'UNSELLABLE' && !(p.liqUsd === 0 && num(p.lastLiqAt) > 0);
+  out.markUsd = round(positionMarkUsd(p, now), 4);
+  out.dataState = positionDataState(p, rt || null, now, state.marketHealth && state.marketHealth.state === 'OUTAGE');
+  out.netBreakEvenMult = be.feasible ? round(be.mult, 4) : null;
+  out.recoveredUsd = round(be.recoveredUsd, 4);
+  out.recoveredPct = round(be.recoveredPct, 2);
+  out.capitalAtRiskUsd = round(be.capitalAtRiskUsd, 4);
+  out.freeRoll = be.freeRoll;
   return out;
+}
+
+// Invarianti contabili: cassa, identita dell equity, conservazione dei token, costo residuo
+function accountingInvariants() {
+  const issues = [];
+  let sumPnl = 0;
+  const now = nowMs();
+  for (let i = 0; i < state.openPositions.length; i++) {
+    const p = state.openPositions[i];
+    if (!(num(p.tokens) >= 0)) issues.push(p.ticker + ': token negativi');
+    if (num(p.tokens) > num(p.tokensBought) + 1e-9) issues.push(p.ticker + ': token residui > token acquistati (token creati dal nulla)');
+    const frac = num(p.tokensBought) > 0 ? num(p.tokens) / num(p.tokensBought) : 0;
+    if (Math.abs(num(p.costBasisRemaining) - num(p.outlayUsd) * frac) > Math.max(1e-6, num(p.outlayUsd) * 1e-6)) issues.push(p.ticker + ': costo residuo incoerente');
+    sumPnl += num(p.realizedPartialUsd) + positionMarkUsd(p, now) - num(p.outlayUsd);
+  }
+  const eq = calcTotalEquity();
+  const expectedEq = num(state.startEquity) + num(state.stats.realizedPnl) - num(state.stats.orphanFeesUsd) + sumPnl;
+  const identityDrift = eq - expectedEq;
+  if (Math.abs(identityDrift) > 0.01) issues.push('identita equity violata: deriva ' + identityDrift.toFixed(4));
+  const b = reconcileBooks();
+  if (!b.ok) issues.push('deriva di cassa ' + b.drift);
+  return { identityDrift: round(identityDrift, 6), invariantsOk: issues.length === 0, issues: issues.slice(0, 10) };
 }
 
 function buildStateResponse() {
@@ -3697,7 +5831,8 @@ function buildStateResponse() {
 
   return {
     ok: true,
-    serverTime: Date.now(),
+    serverTime: nowMs(),
+    standby: instanceStandby,
     instanceId: INSTANCE_ID,
     version: VERSION,
     mode: EXECUTION_MODE.toUpperCase(),
@@ -3715,6 +5850,28 @@ function buildStateResponse() {
     feesPaid: round(state.feesPaid, 4),
     slippagePaid: round(state.slippagePaid, 4),
     rugLossPaid: round(state.rugLossPaid, 4),
+    writeOffLossPaid: round(state.writeOffLossPaid, 4),
+    paperOnly: true,
+    pauseCode: state.pauseCode,
+    marketHealth: Object.assign({}, state.marketHealth),
+    risk: {
+      killSwitch: !!state.killSwitch,
+      hardHalt: !!state.hardHalt,
+      riskPerTradePct: RISK_PER_TRADE_PCT,
+      maxOpenRiskPct: MAX_OPEN_RISK_PCT,
+      maxExposurePct: MAX_EXPOSURE_PCT,
+      openRiskUsd: round(openRiskUsd(), 4),
+      exposureUsd: round(exposureUsd(), 4),
+      feeDragPct: state.startEquity > 0 ? round(num(state.feesPaid) / state.startEquity * 100, 2) : 0,
+      maxFeeDragPct: MAX_FEE_DRAG_PCT,
+      consecutiveLossPause: CONSEC_LOSS_PAUSE,
+      baselineEquity: round(num(state.dayStartEquity), 4),
+      baselineAt: num(state.dayStartAt),
+      nextBaselineRolloverAt: num(state.dayStartAt) + DAY_MS,
+      baselineLog: (state.baselineLog || []).slice(0, 10),
+      entryBlock: entryBlockReason()
+    },
+    candidates: scoreAudit.slice(0, 12),
     config: {
       maxPositions: MAX_POSITIONS,
       sizePct: SIZE_PCT,
@@ -3757,7 +5914,9 @@ function buildStateResponse() {
         tp2Pct: TP2_PCT,
         tp3Mult: TP3_MULT,
         timeStopMin: TIME_STOP_MIN,
-        timeStopMult: TIME_STOP_MULT
+        timeStopMult: TIME_STOP_MULT,
+        earlyProtectMode: EX.earlyMode,
+        trailNetBeFloor: EX.netBeFloor
       },
       execution: {
         mode: EXECUTION_MODE.toUpperCase(),
@@ -3776,17 +5935,17 @@ function buildStateResponse() {
       }
     },
     agents: state.agents,
-    openPositions: state.openPositions,
+    openPositions: state.openPositions.map(publicPosition),
     closedTrades: state.closedTrades.slice(0, 50),
     equityHistory: sampleHistory(state.equityHistory, 400),
     logs: state.logs.slice(0, 50),
     stats: Object.assign({}, state.stats, {
       winRate: round(winRate, 1),
-      uptimeMs: Date.now() - START_TIME
+      uptimeMs: nowMs() - START_TIME
     }),
     analytics: computeAnalytics(),
     funnel: Object.assign({}, f, {
-      sinceMs: Date.now() - f.since,
+      sinceMs: nowMs() - f.since,
       gatePassPct: f.evaluated > 0 ? round(f.passedGates / f.evaluated * 100, 2) : 0,
       scorePassPct: f.evaluated > 0 ? round(f.passedScore / f.evaluated * 100, 2) : 0,
       reasonsTop: topEntries(f.reasons, 8),
@@ -3804,22 +5963,29 @@ function buildStateResponse() {
       exitReservePerPositionSol: round(exitReserveSol(), 6),
       solUsd: round(getSolUsd(), 2)
     },
-    books: reconcileBooks(),
-    network: networkSnapshot()
+    books: Object.assign(reconcileBooks(), accountingInvariants()),
+    network: networkTelemetry()
   };
 }
 
 function handleRequest(req, res) {
-  const urlPath = (req.url || '/').split('?')[0];
+  const rawUrl = String(req.url || '/');
+  if (rawUrl.length > 2048) {
+    sendJson(res, 414, { ok: false, error: 'URL troppo lunga.' }, req);
+    return;
+  }
+  const urlPath = rawUrl.split('?')[0];
   const method = String(req.method || 'GET').toUpperCase();
+  if (typeof req.on === 'function') req.on('error', function () { /* richiesta interrotta dal client */ });
 
+  // /health e pubblico e NON espone informazioni operative (niente stato, posizioni o saldi)
   if (urlPath === '/health') {
-    sendJson(res, 200, { ok: true, instanceId: INSTANCE_ID, status: state.status, openPositions: state.openPositions.length }, false);
+    sendJson(res, 200, { ok: true, instanceId: INSTANCE_ID, version: VERSION, mode: 'PAPER', standby: instanceStandby }, req);
     return;
   }
 
   if (method === 'OPTIONS') {
-    res.writeHead(204, urlPath === '/api/state' ? corsHeaders() : { 'Cache-Control': 'no-store' });
+    res.writeHead(204, Object.assign({ 'Cache-Control': 'no-store' }, SECURITY_HEADERS, corsHeadersFor(req)));
     res.end();
     return;
   }
@@ -3827,68 +5993,98 @@ function handleRequest(req, res) {
   if ((method === 'GET' || method === 'HEAD') && (urlPath === '/' || urlPath === '/index.html')) {
     fs.readFile(HTML_FILE, 'utf8', function (err, html) {
       if (err) {
-        res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.writeHead(500, Object.assign({ 'Content-Type': 'text/plain; charset=utf-8' }, SECURITY_HEADERS));
         res.end('Errore: file index.html non trovato nella root del progetto.');
         return;
       }
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' });
+res.writeHead(200, Object.assign({ 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache', 'Content-Security-Policy': HTML_CSP }, SECURITY_HEADERS));
       res.end(html);
     });
     return;
   }
 
   if (method === 'GET' && urlPath === '/manifest.json') {
-    res.writeHead(200, { 'Content-Type': 'application/manifest+json; charset=utf-8', 'Cache-Control': 'no-cache' });
+    res.writeHead(200, Object.assign({ 'Content-Type': 'application/manifest+json; charset=utf-8', 'Cache-Control': 'no-cache' }, SECURITY_HEADERS));
     res.end(MANIFEST_JSON);
     return;
   }
 
   if (method === 'GET' && urlPath === '/sw.js') {
-    res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'no-cache' });
+    res.writeHead(200, Object.assign({ 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'no-cache' }, SECURITY_HEADERS));
     res.end(SERVICE_WORKER_JS);
     return;
   }
 
   if (method === 'GET' && (urlPath === '/icon-192.png' || urlPath === '/icon-512.png' || urlPath === '/favicon.ico')) {
-    res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'public, max-age=86400' });
+    res.writeHead(200, Object.assign({ 'Content-Type': 'image/png', 'Cache-Control': 'public, max-age=86400' }, SECURITY_HEADERS));
     res.end(urlPath === '/icon-512.png' ? ICON_512_PNG : ICON_192_PNG);
     return;
   }
 
   if (urlPath.startsWith('/api/')) {
-    if (!checkAuth(req)) {
-      sendJson(res, 401, { ok: false, error: 'Non autorizzato: token non valido o mancante.' }, urlPath === '/api/state');
+    const ip = clientIp(req);
+    if (apiRateLimited(ip, nowMs())) {
+      sendJson(res, 429, { ok: false, error: 'Troppe richieste: rallenta.' }, req, { 'Retry-After': '30' });
+      return;
+    }
+    const auth = authDecision(req);
+    if (!auth.ok) {
+      const extra = auth.retryAfterS ? { 'Retry-After': String(auth.retryAfterS) } : undefined;
+      const body = { ok: false, error: auth.error };
+      if (auth.code) body.code = auth.code;
+      sendJson(res, auth.status, body, req, extra);
       return;
     }
 
     if (method === 'GET' && urlPath === '/api/state') {
-      sendJson(res, 200, buildStateResponse(), true);
+      sendJson(res, 200, buildStateResponse(), req);
       return;
     }
 
     if (method === 'POST' && urlPath === '/api/reset') {
       const ct = String(req.headers['content-type'] || '').toLowerCase();
       if (ct.indexOf('application/json') !== 0) {
-        sendJson(res, 415, { ok: false, error: 'Serve Content-Type application/json.' }, false);
+        sendJson(res, 415, { ok: false, error: 'Serve Content-Type application/json.' }, req);
         return;
       }
-      let body = '';
+      // protezione da richieste duplicate: un solo reset alla volta e non piu di uno ogni RESET_COOLDOWN_MS
+      if (resetInFlight || (lastResetAt > 0 && nowMs() - lastResetAt < RESET_COOLDOWN_MS)) {
+        sendJson(res, 429, { ok: false, error: 'Reset gia in corso o appena eseguito: attendi qualche secondo.' }, req, { 'Retry-After': '15' });
+        return;
+      }
+      const chunks = [];
+      let size = 0;
       let tooBig = false;
       req.on('data', function (chunk) {
-        body += chunk;
-        if (body.length > 1e4) {
+        size += chunk.length;
+        if (size > 1e4) {
           tooBig = true;
-          req.destroy();
+          return;
         }
+        chunks.push(chunk);
       });
       req.on('end', async function () {
-        if (tooBig) return;
+        if (tooBig) {
+          sendJson(res, 413, { ok: false, error: 'Corpo della richiesta troppo grande.' }, req);
+          return;
+        }
+        let parsed;
         try {
-          const parsed = JSON.parse(body || '{}');
-          if (parsed.confirm !== 'RESET') {
-            sendJson(res, 400, { ok: false, error: 'Conferma RESET mancante.' }, false);
-            return;
-          }
+          parsed = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+        } catch (err) {
+          sendJson(res, 400, { ok: false, error: 'Richiesta JSON non valida.' }, req);
+          return;
+        }
+        if (!parsed || typeof parsed !== 'object' || parsed.confirm !== 'RESET') {
+          sendJson(res, 400, { ok: false, error: 'Conferma RESET mancante.' }, req);
+          return;
+        }
+        if (resetInFlight) {
+          sendJson(res, 429, { ok: false, error: 'Reset gia in corso.' }, req);
+          return;
+        }
+        resetInFlight = true;
+        try {
           const oldEq = calcTotalEquity();
           // il riepilogo pre-reset non deve mai bloccare l API: attesa massima 4 secondi, poi si prosegue
           await Promise.race([
@@ -3899,19 +6095,24 @@ function handleRequest(req, res) {
               'PnL Realizzato: ' + usd(state.stats.realizedPnl) + NL +
               'Fee pagate: ' + usd(state.feesPaid)
             ),
-            sleep(4000)
+            sleepFn(4000)
           ]);
-          resetSession('dashboard');
-          sendJson(res, 200, { ok: true }, false);
+          resetSession('dashboard (' + ip + ')');
+          lastResetAt = nowMs();
+          sendJson(res, 200, { ok: true }, req);
         } catch (err) {
-          sendJson(res, 400, { ok: false, error: 'Richiesta JSON non valida.' }, false);
+          sendJson(res, 500, { ok: false, error: 'Reset non riuscito.' }, req);
+        } finally {
+          resetInFlight = false;
         }
       });
       return;
     }
+    sendJson(res, 404, { ok: false, error: 'Endpoint non trovato.' }, req);
+    return;
   }
 
-  res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+  res.writeHead(404, Object.assign({ 'Content-Type': 'text/plain; charset=utf-8' }, SECURITY_HEADERS));
   res.end('404 Not Found');
 }
 
@@ -3924,6 +6125,212 @@ let monitorTimer = null;
 let scannerTimer = null;
 let tgTimer = null;
 
+// ---------------------------------------------------------------------------
+// LOCK DI ISTANZA: un solo processo alla volta puo gestire lo stesso portafoglio simulato e lo stesso file di stato.
+//  - file data/instance.lock con battito (creazione esclusiva 'wx'; scaduto se il battito e vecchio o il processo e morto)
+//  - opzionale: lock su Redis (UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN) per istanze su macchine diverse
+// Un istanza senza lock resta in STANDBY: nessun ordine, nessun salvataggio, nessun polling Telegram. /health risponde.
+// Il salvataggio atomico NON sostituisce questa protezione.
+// ---------------------------------------------------------------------------
+const LOCK_FILE = path.join(DATA_DIR, 'instance.lock');
+const LOCK_STALE_MS = Math.max(15000, envNum('LOCK_STALE_S', 45) * 1000);
+const LOCK_HEARTBEAT_MS = 10000;
+const HOST_ID = process.env.RENDER_INSTANCE_ID || process.env.HOSTNAME || 'local';
+const UPSTASH_URL = envStr('UPSTASH_REDIS_REST_URL');
+const UPSTASH_TOKEN = envStr('UPSTASH_REDIS_REST_TOKEN');
+const REDIS_LOCK_KEY = 'gemini-bot:instance-lock';
+let instanceStandby = false;
+let lockTimer = null;
+let lockFailStreak = 0;
+
+function readLockFile() {
+  try {
+    return JSON.parse(fs.readFileSync(LOCK_FILE, 'utf8'));
+  } catch (e) {
+    return null;
+  }
+}
+
+function pidAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return !!e && e.code === 'EPERM';
+  }
+}
+
+function lockRecord(startedAt) {
+  const now = nowMs();
+  return JSON.stringify({ instance: INSTANCE_ID, pid: process.pid, host: HOST_ID, startedAt: startedAt || now, heartbeatAt: now });
+}
+
+// Acquisizione sincrona del lock su file. ok = true se il lock e nostro (nuovo, rinnovato o preso da un proprietario scaduto)
+function acquireFileLock() {
+  ensureDataDir();
+  const now = nowMs();
+  try {
+    fs.writeFileSync(LOCK_FILE, lockRecord(now), { flag: 'wx' });
+    return { ok: true };
+  } catch (e) {
+    if (!e || e.code !== 'EEXIST') return { ok: false, error: 'lock non scrivibile: ' + (e && e.message ? e.message : 'errore') };
+  }
+  const cur = readLockFile();
+  if (cur && cur.instance === INSTANCE_ID) {
+    writeFileAtomic(LOCK_FILE, lockRecord(num(cur.startedAt)));
+    return { ok: true };
+  }
+  const age = cur ? now - num(cur.heartbeatAt) : Infinity;
+  const sameHost = !!cur && cur.host === HOST_ID;
+  const ownerAlive = sameHost && cur.pid ? pidAlive(cur.pid) : true;
+  if (cur && age < LOCK_STALE_MS && ownerAlive) return { ok: false, owner: cur };
+  try {
+    fs.unlinkSync(LOCK_FILE);
+  } catch (e2) {
+    // gia rimosso da un altro processo
+  }
+  try {
+    fs.writeFileSync(LOCK_FILE, lockRecord(now), { flag: 'wx' });
+    return { ok: true, tookOver: true };
+  } catch (e3) {
+    return { ok: false, owner: readLockFile() };
+  }
+}
+
+async function redisCmd(args) {
+  const data = await fetchJson(UPSTASH_URL, 5000, { 'Authorization': 'Bearer ' + UPSTASH_TOKEN }, { method: 'POST', key: 'redis-lock', body: args });
+  return data && typeof data === 'object' ? data.result : undefined;
+}
+
+async function acquireRedisLock() {
+  const r = await redisCmd(['SET', REDIS_LOCK_KEY, INSTANCE_ID, 'NX', 'PX', String(LOCK_STALE_MS)]);
+  if (r === 'OK') return { ok: true };
+  const cur = await redisCmd(['GET', REDIS_LOCK_KEY]);
+  if (cur === INSTANCE_ID) {
+    await redisCmd(['PEXPIRE', REDIS_LOCK_KEY, String(LOCK_STALE_MS)]);
+    return { ok: true };
+  }
+  return { ok: false, owner: cur };
+}
+
+async function acquireInstanceLock() {
+  const f = acquireFileLock();
+  if (!f.ok) return { ok: false, via: 'file', owner: f.owner || null, error: f.error || '' };
+  if (UPSTASH_URL && UPSTASH_TOKEN) {
+    // fail-closed: se Redis e configurato ma non raggiungibile, non si puo escludere un altra istanza
+    const r = await acquireRedisLock();
+    if (!r.ok) return { ok: false, via: 'redis', owner: r.owner || null };
+  }
+  return { ok: true };
+}
+
+function releaseInstanceLock() {
+  try {
+    const cur = readLockFile();
+    if (cur && cur.instance === INSTANCE_ID) fs.unlinkSync(LOCK_FILE);
+  } catch (e) {
+    // best effort
+  }
+  if (UPSTASH_URL && UPSTASH_TOKEN) {
+    redisCmd(['GET', REDIS_LOCK_KEY]).then(function (cur) {
+      if (cur === INSTANCE_ID) return redisCmd(['DEL', REDIS_LOCK_KEY]);
+      return null;
+    }).catch(function () { /* best effort */ });
+  }
+}
+
+function enterStandby(why) {
+  if (instanceStandby) return;
+  instanceStandby = true;
+  addLog('SYSTEM STANDBY: ' + why + ' - questa istanza non fa trading ne scrive lo stato');
+  auditLog('standby', { why: why });
+}
+
+// battito periodico: l istanza attiva rinnova il lock; quella in standby tenta di subentrare (ricaricando lo stato)
+async function lockLoop() {
+  if (shuttingDown) return;
+  try {
+    const r = await acquireInstanceLock();
+    if (instanceStandby) {
+      if (r.ok) {
+        instanceStandby = false;
+        lockFailStreak = 0;
+        loadState();
+        addLog('SYSTEM Lock acquisito: istanza ATTIVA (stato ricaricato dal disco)');
+        auditLog('lock-acquired', {});
+      }
+    } else if (r.ok) {
+      lockFailStreak = 0;
+    } else {
+      enterStandby('lock persa a favore di un altra istanza (' + (r.via || 'file') + ')');
+    }
+  } catch (err) {
+    // errore transitorio (es. Redis): si resta attivi per qualche battito, poi si cede (fail-closed)
+    lockFailStreak++;
+    if (!instanceStandby && lockFailStreak >= 3) enterStandby('lock non verificabile da ' + lockFailStreak + ' battiti: ' + redact(err && err.message ? err.message : 'errore'));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// VALIDAZIONE DELLA CONFIGURAZIONE (all avvio): valori fuori intervallo o logicamente incompatibili fermano il servizio
+// ---------------------------------------------------------------------------
+function collectConfig() {
+  return {
+    START_EQUITY: START_EQUITY, SIZE_PCT: SIZE_PCT, MIN_TRADE_USD: MIN_TRADE_USD, MAX_POSITIONS: MAX_POSITIONS,
+    STOP_LOSS_MULT: EX.stopLoss, TP1_MULT: EX.tp1Mult, TP1_PCT: EX.tp1Pct, TP2_MULT: EX.tp2Mult, TP2_PCT: EX.tp2Pct, TP3_MULT: EX.tp3Mult,
+    HARD_FLOOR_PCT: HARD_FLOOR_PCT, DAILY_DD_PCT: DAILY_DD_PCT, RISK_PER_TRADE_PCT: RISK_PER_TRADE_PCT, MAX_OPEN_RISK_PCT: MAX_OPEN_RISK_PCT,
+    MAX_EXPOSURE_PCT: MAX_EXPOSURE_PCT, MIN_ENTRY_SCORE: MIN_ENTRY_SCORE, MIN_LIQ_USD: MIN_LIQ_USD, MAX_SIZE_LIQ_FRAC: MAX_SIZE_LIQ_FRAC,
+    RUG_MIN_LP_LOCKED_PCT: RUG_MIN_LP_LOCKED_PCT, PRICE_STALE_MS: PRICE_STALE_MS, MONITOR_INTERVAL_MS: MONITOR_INTERVAL_MS,
+    SCAN_INTERVAL_MS: SCAN_INTERVAL_MS, QUOTE_TTL_MS: QUOTE_TTL_MS, EXEC_MAX_ATTEMPTS: EXEC_MAX_ATTEMPTS,
+    DASHBOARD_TOKEN_SET: !!DASHBOARD_TOKEN, ALLOW_INSECURE_DASHBOARD: ALLOW_INSECURE_DASHBOARD, ALLOW_QUERY_TOKEN: ALLOW_QUERY_TOKEN,
+    TG_TOKEN_SET: !!TG_BOT_TOKEN, TG_CHAT_ID: TG_CHAT_ID, TG_ALLOWED_USERS: TG_ALLOWED_USER_IDS.length,
+    EXECUTION_MODE_REQUESTED: EXECUTION_MODE_REQUESTED, CORS_WILDCARD: CORS_ORIGINS.indexOf('*') >= 0,
+    TRUST_OVERRIDES_LP: envBool('RUG_TRUST_OVERRIDES_LP', false)
+  };
+}
+
+function validateConfigValues(c) {
+  const errors = [];
+  const warnings = [];
+  function range(name, v, lo, hi) {
+    if (!(Number.isFinite(v) && v >= lo && v <= hi)) errors.push(name + '=' + v + ' fuori intervallo [' + lo + ', ' + hi + ']');
+  }
+  range('STOP_LOSS_MULT', c.STOP_LOSS_MULT, 0.3, 0.99);
+  if (!(c.TP1_MULT > 1)) errors.push('TP1_MULT deve essere > 1');
+  if (!(c.TP2_MULT > c.TP1_MULT)) errors.push('TP2_MULT deve essere > TP1_MULT');
+  if (!(c.TP3_MULT > c.TP2_MULT)) errors.push('TP3_MULT deve essere > TP2_MULT');
+  range('TP1_PCT', c.TP1_PCT, 1, 99);
+  range('TP2_PCT', c.TP2_PCT, 1, 99);
+  if (c.TP1_PCT + c.TP2_PCT >= 100) errors.push('TP1_PCT + TP2_PCT deve essere < 100 (serve un residuo per il moonbag)');
+  range('SIZE_PCT', c.SIZE_PCT, 0.005, 1);
+  range('HARD_FLOOR_PCT', c.HARD_FLOOR_PCT, 1, 99);
+  range('DAILY_DD_PCT', c.DAILY_DD_PCT, 1, 90);
+  range('MAX_POSITIONS', c.MAX_POSITIONS, 1, 20);
+  range('RUG_MIN_LP_LOCKED_PCT', c.RUG_MIN_LP_LOCKED_PCT, 0, 100);
+  range('MAX_SIZE_LIQ_FRAC', c.MAX_SIZE_LIQ_FRAC, 0.0005, 0.2);
+  if (!(c.START_EQUITY > 0)) errors.push('START_EQUITY deve essere > 0');
+  else if (c.MIN_TRADE_USD >= c.START_EQUITY) errors.push('MIN_TRADE_USD (' + c.MIN_TRADE_USD + ') deve essere inferiore a START_EQUITY (' + c.START_EQUITY + ')');
+  if (c.PRICE_STALE_MS < 2 * c.MONITOR_INTERVAL_MS) errors.push('PRICE_STALE_MS deve essere almeno il doppio di MONITOR_INTERVAL_MS');
+  if (c.SCAN_INTERVAL_MS < 5000) errors.push('SCAN_INTERVAL_MS minimo 5000');
+  if (c.EXEC_MAX_ATTEMPTS < 1) errors.push('EXEC_MAX_ATTEMPTS deve essere >= 1');
+  if (c.EXECUTION_MODE_REQUESTED !== 'paper') warnings.push('EXECUTION_MODE=' + c.EXECUTION_MODE_REQUESTED + ' sara RIFIUTATO: il bot resta in PAPER TRADING');
+  if (c.START_EQUITY * c.SIZE_PCT < c.MIN_TRADE_USD) warnings.push('SIZE_PCT x START_EQUITY e inferiore a MIN_TRADE_USD: il bot non potrebbe mai entrare');
+  if (c.RISK_PER_TRADE_PCT * c.MAX_POSITIONS > c.MAX_OPEN_RISK_PCT * 1.5) warnings.push('RISK_PER_TRADE_PCT x MAX_POSITIONS supera MAX_OPEN_RISK_PCT: il limite aggregato ridurra le size');
+  if (c.MIN_ENTRY_SCORE < 40) warnings.push('MIN_ENTRY_SCORE molto basso (' + c.MIN_ENTRY_SCORE + '): il filtro di qualita e debole');
+  if (!c.DASHBOARD_TOKEN_SET && !c.ALLOW_INSECURE_DASHBOARD) warnings.push('DASHBOARD_TOKEN non impostato: le API /api/* risponderanno 503 (fail-closed) finche non lo imposti');
+  if (c.ALLOW_INSECURE_DASHBOARD) warnings.push('ALLOW_INSECURE_DASHBOARD attivo: API SENZA autenticazione (solo sviluppo locale)');
+  if (c.ALLOW_QUERY_TOKEN) warnings.push('ALLOW_QUERY_TOKEN attivo: il token in URL finisce in log e cronologia (sconsigliato)');
+  if (c.CORS_WILDCARD) warnings.push('CORS_ORIGINS contiene * : qualunque sito puo leggere le API (serve comunque il token)');
+  if (c.TG_TOKEN_SET && !c.TG_CHAT_ID) warnings.push('TG_BOT_TOKEN impostato senza TG_CHAT_ID: Telegram disattivato');
+  if (c.TG_TOKEN_SET && c.TG_CHAT_ID && String(c.TG_CHAT_ID).charAt(0) === '-' && c.TG_ALLOWED_USERS === 0) warnings.push('TG_CHAT_ID e un gruppo ma TG_ALLOWED_USER_IDS e vuoto: nessun comando sara accettato');
+  if (c.TRUST_OVERRIDES_LP) warnings.push('RUG_TRUST_OVERRIDES_LP e IGNORATO: la sicurezza della LP non dipende piu dal nome del DEX');
+  return { errors: errors, warnings: warnings };
+}
+
+function validateConfig() {
+  return validateConfigValues(collectConfig());
+}
+
 function gracefulShutdown(signal) {
   if (shuttingDown) return;
   shuttingDown = true;
@@ -3931,9 +6338,11 @@ function gracefulShutdown(signal) {
   if (monitorTimer) clearInterval(monitorTimer);
   if (scannerTimer) clearInterval(scannerTimer);
   if (tgTimer) clearInterval(tgTimer);
+  if (lockTimer) clearInterval(lockTimer);
   // lo stato e sempre coerente (modifiche sincrone): anche allo scadere del timeout si salva prima di uscire
   const killer = setTimeout(function () {
     saveState();
+    releaseInstanceLock();
     process.exit(0);
   }, 8000);
   const waitLoops = setInterval(function () {
@@ -3941,6 +6350,7 @@ function gracefulShutdown(signal) {
       clearInterval(waitLoops);
       clearTimeout(killer);
       saveState();
+      releaseInstanceLock();
       server.close(function () { process.exit(0); });
       if (typeof server.closeIdleConnections === 'function') server.closeIdleConnections();
       setTimeout(function () { process.exit(0); }, 700);
@@ -3948,22 +6358,56 @@ function gracefulShutdown(signal) {
   }, 100);
 }
 
-function startup() {
-  loadState();
+async function startup() {
+  const cfg = validateConfig();
+  for (let i = 0; i < cfg.warnings.length; i++) console.warn('[CONFIG] ' + cfg.warnings[i]);
+  if (cfg.errors.length > 0) {
+    for (let j = 0; j < cfg.errors.length; j++) console.error('[CONFIG] ERRORE: ' + cfg.errors[j]);
+    console.error('[CONFIG] Configurazione non valida: il servizio non parte.');
+    process.exit(1);
+    return;
+  }
+  // PAPER e vincolante: l adapter deve essere quello paper
+  if (!adapter || adapter.getMode() !== 'PAPER') {
+    console.error('[SYSTEM] Adapter di esecuzione non PAPER: avvio rifiutato.');
+    process.exit(1);
+    return;
+  }
+  let lock = { ok: false };
+  try {
+    lock = await acquireInstanceLock();
+  } catch (err) {
+    lock = { ok: false, via: 'redis', error: redact(err && err.message ? err.message : 'errore') };
+  }
+  if (lock.ok) {
+    loadState();
+  } else {
+    instanceStandby = true;
+    console.warn('[SYSTEM] Lock di istanza NON acquisito (' + (lock.via || 'file') + '): STANDBY, nessun trading finche l altra istanza non termina.');
+  }
   if (EXECUTION_MODE_REQUESTED !== 'paper') {
     addLog('SYSTEM EXECUTION_MODE=' + EXECUTION_MODE_REQUESTED + ' RIFIUTATO: il bot resta in PAPER TRADING');
   }
+  if (KILL_SWITCH_ENV && !instanceStandby) {
+    state.killSwitch = true;
+    setPause('KILL', 'KILL SWITCH attivo (variabile KILL_SWITCH)');
+  }
 
+  server.requestTimeout = 30000;
+  server.headersTimeout = 15000;
+  server.keepAliveTimeout = 5000;
+  server.maxHeadersCount = 60;
   server.listen(PORT, '0.0.0.0', function () {
     console.log('====================================================');
-    console.log(' GEMINI BOT v' + VERSION + ' [PAPER] ATTIVO SULLA PORTA ' + PORT + ' (Istanza: ' + INSTANCE_ID + ')');
-    console.log(' Auth Token: ' + (DASHBOARD_TOKEN ? 'ATTIVO' : 'DISATTIVO (Accesso libero)'));
-    console.log(' Monitor ' + (MONITOR_INTERVAL_MS / 1000) + 's | Scanner ' + (SCAN_INTERVAL_MS / 1000) + 's | Prezzi: Jupiter + DexScreener fallback');
+    console.log(' GEMINI BOT v' + VERSION + ' [PAPER] ATTIVO SULLA PORTA ' + PORT + ' (Istanza: ' + INSTANCE_ID + ')' + (instanceStandby ? ' [STANDBY]' : ''));
+    console.log(' Auth Token: ' + (DASHBOARD_TOKEN ? 'ATTIVO' : (ALLOW_INSECURE_DASHBOARD ? 'DISATTIVO (ALLOW_INSECURE_DASHBOARD)' : 'MANCANTE: API bloccate (fail-closed)')));
+    console.log(' Monitor ' + (MONITOR_INTERVAL_MS / 1000) + 's | Scanner ' + (SCAN_INTERVAL_MS / 1000) + 's | Prezzi: Jupiter + DexScreener (pool specifica)');
     console.log(' Discovery: Jupiter recent/trending + DexScreener profiles/boosts + GeckoTerminal new' + (CG_API_KEY ? ' (chiave Demo)' : ' (senza chiave)') + ' | Score minimo ' + MIN_ENTRY_SCORE);
     console.log('====================================================');
 
     monitorTimer = setInterval(monitorTick, MONITOR_INTERVAL_MS);
     scannerTimer = setInterval(scannerTick, SCAN_INTERVAL_MS);
+    lockTimer = setInterval(lockLoop, LOCK_HEARTBEAT_MS);
     monitorTick();
     scannerTick();
 
@@ -3978,12 +6422,17 @@ function startup() {
   process.on('SIGTERM', function () { gracefulShutdown('SIGTERM'); });
   process.on('SIGINT', function () { gracefulShutdown('SIGINT'); });
   process.on('unhandledRejection', function (r) {
-    console.error('[SYSTEM] unhandledRejection:', r && r.message ? r.message : r);
+    console.error('[SYSTEM] unhandledRejection:', redact(r && r.message ? r.message : String(r)));
   });
 }
 
+
+
 if (require.main === module) {
-  startup();
+  startup().catch(function (err) {
+    console.error('[SYSTEM] Avvio non riuscito:', redact(err && err.message ? err.message : String(err)));
+    process.exit(1);
+  });
 } else {
   module.exports = {
     getState: function () { return state; },
@@ -4001,6 +6450,8 @@ if (require.main === module) {
     cleanupSeenMints: cleanupSeenMints,
     calcTotalEquity: calcTotalEquity,
     buildStateResponse: buildStateResponse,
+    publicPosition: publicPosition,
+    accountingInvariants: accountingInvariants,
     buildStatusText: buildStatusText,
     buildFunnelText: buildFunnelText,
     computeAnalytics: computeAnalytics,
@@ -4008,10 +6459,103 @@ if (require.main === module) {
     saveState: saveState,
     isRunning: function () { return { monitor: isMonitorRunning, scanner: isScannerRunning }; },
     // --- funzioni interne esposte per i test ---
+    setClock: setClock,
+    setMarketFeed: setMarketFeed,
+    setSolPrice: setSolPrice,
+    isMint: isMint,
+    QUOTE_OK: QUOTE_OK,
+    CLOSED_MAX: CLOSED_MAX,
+    discoverySrc: discoverySrc,
+    addLog: addLog,
+    LiveSolanaExecutionAdapter: LiveSolanaExecutionAdapter,
+    createExecutionAdapter: createExecutionAdapter,
+    EXECUTION_MODE: EXECUTION_MODE,
+    EXECUTION_MODE_REQUESTED: EXECUTION_MODE_REQUESTED,
+    orderLocks: orderLocks,
+    setSolUsdForTests: function (v) { setSolPrice(v); },
+    chargeFailedEntry: chargeFailedEntry,
+    chargeFailedExit: chargeFailedExit,
+    rejectExec: rejectExec,
+    getSolUsd: getSolUsd,
+    refreshSolPriceIfStale: refreshSolPriceIfStale,
+    validateConfigValues: validateConfigValues,
+    validateConfig: validateConfig,
+    collectConfig: collectConfig,
+    acquireInstanceLock: acquireInstanceLock,
+    acquireFileLock: acquireFileLock,
+    releaseInstanceLock: releaseInstanceLock,
+    lockLoop: lockLoop,
+    enterStandby: enterStandby,
+    isStandby: function () { return instanceStandby; },
+    setStandby: function (v) { instanceStandby = !!v; },
+    authDecision: authDecision,
+    checkAuth: checkAuth,
+    safeEqual: safeEqual,
+    corsHeadersFor: corsHeadersFor,
+    handleTelegramCommand: handleTelegramCommand,
+    tgAuthorized: tgAuthorized,
+    apiRateLimited: apiRateLimited,
+    LOCK_FILE: LOCK_FILE,
+    DATA_DIR: DATA_DIR,
+    STATE_FILE: STATE_FILE,
+    EX: EX,
+    setExitConfig: setExitConfig,
+    netBreakEven: netBreakEven,
+    earlyProtectStop: earlyProtectStop,
+    tickVolPct: tickVolPct,
+    estimateLossPct: estimateLossPct,
+    openRiskUsd: openRiskUsd,
+    exposureUsd: exposureUsd,
+    resumeBot: resumeBot,
+    logBaselineReset: logBaselineReset,
+    setPause: setPause,
+    networkTelemetry: networkTelemetry,
+    fetchJson: fetchJson,
+    netStats: netStats,
+    setSleep: setSleep,
+    sessionChanged: sessionChanged,
+    noteSellFailure: noteSellFailure,
+    writeOffPosition: writeOffPosition,
+    freshEntryPrice: freshEntryPrice,
+    dsPairs: dsPairs,
+    assessMarketHealth: assessMarketHealth,
+    entryBlockReason: entryBlockReason,
+    positionDataState: positionDataState,
+    cpmmOut: cpmmOut,
+    poolReserves: poolReserves,
+    nowMs: nowMs,
+    numOrNull: numOrNull,
+    nonNegOrNull: nonNegOrNull,
+    posOrNull: posOrNull,
+    positionMarkUsd: positionMarkUsd,
+    isPriceStale: isPriceStale,
+    snapshotRuntime: snapshotRuntime,
+    restoreRuntime: restoreRuntime,
+    kIndexFor: kIndexFor,
+    auditLog: auditLog,
+    redact: redact,
+    writeFileAtomic: writeFileAtomic,
     pairMetrics: pairMetrics,
     scorePair: scorePair,
     evaluatePair: evaluatePair,
     classifyRugReport: classifyRugReport,
+    classifyPoolKind: classifyPoolKind,
+    classifyNoPair: classifyNoPair,
+    scoreAudit: scoreAudit,
+    stageBySource: stageBySource,
+    discoveryPool: discoveryPool,
+    noPairAttempts: noPairAttempts,
+    rescanGap: rescanGap,
+    enrichRugWithFullReport: enrichRugWithFullReport,
+    classifyMintAccount: classifyMintAccount,
+    applyOnchainCheck: applyOnchainCheck,
+    extractPoolLp: extractPoolLp,
+    normRiskName: normRiskName,
+    matchRugAlias: matchRugAlias,
+    RUG_RISK_ALIASES: RUG_RISK_ALIASES,
+    pendingPolicy: pendingPolicy,
+    rugResult: rugResult,
+    setMintCooldown: setMintCooldown,
     runRugCheckAgent: runRugCheckAgent,
     runSizerAgent: runSizerAgent,
     runScannerAgent: runScannerAgent,
@@ -4022,7 +6566,6 @@ if (require.main === module) {
     getRt: getRt,
     posRt: posRt,
     rugCache: rugCache,
-    discoveryPool: discoveryPool,
     executeBuy: executeBuy,
     executeSell: executeSell,
     applyBuyFill: applyBuyFill,
@@ -4042,11 +6585,9 @@ if (require.main === module) {
     worstCaseSol: worstCaseSol,
     exitReserveSol: exitReserveSol,
     setSolPrice: setSolPrice,
-    fetchJson: fetchJson,
     dsTokens: dsTokens,
     jupiterPrices: jupiterPrices,
     fetchMonitorData: fetchMonitorData,
-    netStats: netStats,
     ENDPOINT_GAP_MS: ENDPOINT_GAP_MS,
     parsePctText: parsePctText,
     parseJupTokens: parseJupTokens,
