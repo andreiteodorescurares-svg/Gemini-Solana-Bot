@@ -4,7 +4,7 @@ Gemini Bot v3 - dashboard autocontenuta (zero dipendenze esterne), servita da GE
 Dati: GET /api/state ogni 3s con header Authorization: Bearer <token>. Token da ?token= (poi tolto dall'URL) o da localStorage.
 Reset: POST /api/reset con {"confirm":"RESET"} dopo doppia conferma. PWA: /manifest.json, /icon-192.png, /sw.js.
 Campi letti da buildStateResponse(): equity, startEquity, peakEquity, availableCash, pnl, pnlPct, unrealizedPnl, drawdownPct,
-feesPaid, slippagePaid, config, openPositions, closedTrades, equityHistory, logs, stats, analytics, funnel, gas, books, network. (v3.2: campi aggiuntivi opzionali marketHealth, risk, candidates, paperOnly, standby; la dashboard funziona anche con il backend 3.1.1)
+feesPaid, slippagePaid, config, openPositions, closedTrades, equityHistory, logs, stats, analytics, funnel, gas, books, network. (v3.2: campi aggiuntivi opzionali marketHealth, risk, candidates, paperOnly, standby; v3.3: passport, candidates[].market, risk.sizerBlock, risk.lastSizerReject; la dashboard funziona anche con il backend 3.1.1)
 -->
 <html lang="it">
 <head>
@@ -47,6 +47,7 @@ input{width:130px}
 .tr{height:5px;margin:6px 0;overflow:hidden;background:#16203a;border-radius:3px}.tr i{display:block;height:100%;background:var(--g)}
 .kv{display:grid;grid-template-columns:auto 1fr;gap:3px 12px}.kv span{color:var(--mu)}.kv b{font-weight:500;text-align:right}
 .hd{display:flex;justify-content:space-between;align-items:baseline;gap:8px}
+.ad{margin-top:4px;font:10px/1.5 var(--mono);color:var(--mu);word-break:break-all}td.pp{white-space:normal;word-break:break-all;font-size:10px}
 .tg{padding:0 6px;border:1px solid var(--bd);border-radius:4px;font:10px var(--mono);color:var(--mu)}.tg.on{color:var(--g);border-color:#1f6f55;background:#0c2a22}
 .pl{display:flex;flex-wrap:wrap;gap:6px;align-items:center}.pl>div{flex:1;min-width:64px;padding:6px 8px;border:1px solid var(--bd);border-radius:8px}.pl b{display:block;font:600 17px var(--mono)}
 .br{display:grid;grid-template-columns:54px 1fr 40px;gap:6px;align-items:center;margin:3px 0;font:11px var(--mono)}.br i{display:block;height:8px;border-radius:3px;background:var(--r);opacity:.75}
@@ -97,7 +98,7 @@ tr.hl td{color:var(--a)}
 (function () {
 'use strict';
 var K = 'gb_token', CL = 6, CR = 58, tok = '', cs = 'init', lastOk = 0, busy = 0, timer = 0, pts = [], st0 = 0, hovX = -1;
-var LC = { ENTER: '#34d399', EXIT: '#fbbf24', TP: '#6ee7b7', MOONBAG: '#a78bfa', SKIP: '#7e8ba3', FILTERED: '#64748b', SYSTEM: '#60a5fa', GAS: '#fb923c', RUGCHECK: '#f87171', EXEC: '#f472b6', SCAN: '#94a3b8', WAIT: '#94a3b8' };
+var LC = { ENTER: '#34d399', EXIT: '#fbbf24', TP: '#6ee7b7', MOONBAG: '#a78bfa', SKIP: '#7e8ba3', FILTERED: '#64748b', SYSTEM: '#60a5fa', GAS: '#fb923c', RUGCHECK: '#f87171', EXEC: '#f472b6', SCAN: '#94a3b8', WAIT: '#94a3b8', SIZER: '#fbbf24' };
 function $(i) { return document.getElementById(i); }
 function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return '&#' + c.charCodeAt(0) + ';'; }); }
 function N(v) { v = Number(v); return isFinite(v) ? v : 0; }
@@ -110,6 +111,22 @@ function hm(t) { var d = new Date(N(t)); return ('0' + d.getHours()).slice(-2) +
 function tl(t) { var d = new Date(N(t)); return ('0' + d.getDate()).slice(-2) + '/' + ('0' + (d.getMonth() + 1)).slice(-2) + ' ' + hm(t).slice(0, 5); }
 function dur(ms) { var s = Math.max(0, Math.floor(N(ms) / 1000)), h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60); return h ? h + 'h ' + m + 'm' : m ? m + 'm ' + (s % 60) + 's' : s + 's'; }
 function kv(r) { return '<div class="kv">' + r.map(function (x) { return '<span>' + x[0] + '</span><b class="' + (x[2] || '') + '">' + x[1] + '</b>'; }).join('') + '</div>'; }
+// valore di mercato: mancante = n/d, mai zero inventato
+function M(v) { return v === null || v === undefined || !isFinite(Number(v)) ? 'n/d' : '$' + Math.round(Number(v)).toLocaleString('en-US'); }
+function srcl(s) { s = String(s || ''); return /pairs/.test(s) ? 'DexScreener pool' : /tokens/.test(s) ? 'DexScreener token' : s; }
+function datum(d) { return !d || d.value === null || d.value === undefined ? 'n/d' : M(d.value) + (d.at ? '<br><span class="s" title="' + esc(d.source) + ' (ora di ricezione)">' + esc(srcl(d.source)) + ' ' + hm(d.at) + '</span>' : ''); }
+// Passaporto Operativo: identita (mint, pool, DEX) e valori di mercato all'ingresso
+function passp(p) {
+  var pp = p.passport || {}, lq = pp.liquidityUsd || (p.entryLiqUsd === null || p.entryLiqUsd === undefined ? null : { value: p.entryLiqUsd });
+  return '<div class="l" style="margin-top:8px">Passaporto</div>' +
+    kv([['Market cap ingresso', datum(pp.marketCapUsd)], ['FDV ingresso', datum(pp.fdvUsd)], ['Liquidita ingresso', datum(lq)], ['DEX', esc(pp.dex || p.dexId || p.dex || 'n/d')]]) +
+    '<div class="ad">mint ' + esc(p.mint || 'n/d') + '<br>pool ' + esc(pp.pairAddress || p.pairAddress || 'n/d') + '<br>trade ' + esc(p.id || 'n/d') + '</div>';
+}
+function trdp(t) {
+  var pp = t.passport || {}, v = function (d) { return !d || d.value === null || d.value === undefined ? 'n/d' : M(d.value) + (d.at ? ' (' + esc(srcl(d.source)) + ' ' + hm(d.at) + ')' : ''); };
+  return '<tr><td colspan="8" class="pp mu">mint ' + esc(t.mint || 'n/d') + ' | pool ' + esc(pp.pairAddress || 'n/d') + ' | ' + esc(pp.dex || 'DEX n/d') +
+    '<br>MC ' + v(pp.marketCapUsd) + ' | FDV ' + v(pp.fdvUsd) + ' | Liq ' + v(pp.liquidityUsd) + '</td></tr>';
+}
 function note(m, ok) { var n = $('nt'); n.textContent = m; n.className = 'nt ' + (ok ? 'ok' : 'er'); n.hidden = false; setTimeout(function () { n.hidden = true; }, 4000); }
 
 try {
@@ -131,7 +148,11 @@ function head(j) {
   s.className = 'bd ' + (ok ? 'ok' : 'er'); s.title = j.pauseReason || '';
   k.textContent = b.ok ? 'libri OK' : 'drift ' + U(b.drift, 1); k.className = 'bd ' + (b.ok ? 'ok' : 'er');
   k.title = 'cassa ' + F(b.cash, 4) + ' | attesa ' + F(b.expectedCash, 4) + ' | drift ' + F(b.drift, 4);
-  var msgs = [], rk = j.risk || {}, mh = j.marketHealth || {};
+  var msgs = [], rk = j.risk || {}, mh = j.marketHealth || {}, sz = rk.sizerBlock;
+  if (sz && ok) {
+    s.textContent = j.status + ' \u00b7 sizer bloccato'; s.className = 'bd wn'; s.title = sz.reason || '';
+    msgs.push('<b>Nessun ingresso possibile (Sizer)</b>: ' + esc(sz.category) + ' - ' + esc(sz.reason));
+  }
   if (!ok) msgs.push('<b>' + (hard ? 'Blocco definitivo (hard floor)' : 'Bot in pausa') + '</b>' + (j.pauseReason ? ': ' + esc(j.pauseReason) : '') + '<br>' +
     (hard ? 'Sblocco solo con Reset Sessione o /reset su Telegram.' : 'Riattivabile con /riprendi su Telegram (non azzera il drawdown giornaliero).'));
   if (rk.killSwitch) msgs.push('<b>KILL SWITCH attivo</b>: nessun nuovo ingresso. Le uscite continuano. /unkill su Telegram.');
@@ -258,7 +279,7 @@ function poss(j) {
         ['Liquidita', (p.liqUsd === null || p.liqUsd === undefined ? 'n/d' : L(p.liqUsd)) + ' vs ' + L(p.entryLiqUsd) + ' (' + P(ld, 0) + ')', ld < -30 ? 'dn' : ''],
         ['Pareggio netto', p.netBreakEvenMult ? F(p.netBreakEvenMult, 2) + 'x' : 'n/d'],
         ['Recuperato / a rischio', F(p.recoveredPct, 0) + '% / ' + U(p.capitalAtRiskUsd) + (p.freeRoll ? ' (free-roll)' : '')],
-        ['Score ingresso', F(p.entryScore, 1)], ['Aperta da', dur(now - N(p.openedAt))]]) + '</div>';
+        ['Score ingresso', F(p.entryScore, 1)], ['Aperta da', dur(now - N(p.openedAt))]]) + passp(p) + '</div>';
   }).join('') : '<div class="cd s">Nessuna posizione aperta</div>';
 }
 
@@ -315,7 +336,7 @@ function rej(j) {
 function trd(j) {
   var c = j.closedTrades || [];
   $('ct').innerHTML = c.length ? '<table><tr><th>Ora</th><th>Token</th><th>Net</th><th>%</th><th>Picco</th><th>Min</th><th>Score</th><th>Uscita</th></tr>' + c.slice(0, 30).map(function (t) {
-    return '<tr><td class="mu">' + hm(t.at) + '</td><td>' + esc(t.ticker) + '</td><td class="' + C(t.net) + '">' + U(t.net, 1) + '</td><td class="' + C(t.pnlPct) + '">' + P(t.pnlPct, 1) + '</td><td>' + F(t.peakMult, 2) + 'x</td><td>' + F(t.heldMin, 1) + '</td><td>' + F(t.score, 0) + '</td><td class="w mu">' + esc(t.reason) + '</td></tr>';
+    return '<tr><td class="mu">' + hm(t.at) + '</td><td>' + esc(t.ticker) + '</td><td class="' + C(t.net) + '">' + U(t.net, 1) + '</td><td class="' + C(t.pnlPct) + '">' + P(t.pnlPct, 1) + '</td><td>' + F(t.peakMult, 2) + 'x</td><td>' + F(t.heldMin, 1) + '</td><td>' + F(t.score, 0) + '</td><td class="w mu">' + esc(t.reason) + '</td></tr>' + trdp(t);
   }).join('') + '</table>' : '<div class="s">nessun trade chiuso</div>';
 }
 
@@ -352,16 +373,19 @@ function riskp(j) {
     ['Fee / limite', F(r.feeDragPct, 1) + '% / ' + F(r.maxFeeDragPct, 0) + '% del capitale'],
     ['Baseline giornaliera', U(r.baselineEquity) + ' (rinnovo ' + (r.nextBaselineRolloverAt ? hm(r.nextBaselineRolloverAt) : 'n/d') + ')'],
     ['Kill switch', r.killSwitch ? 'ATTIVO' : 'no', r.killSwitch ? 'dn' : ''],
-    ['Ingressi', r.entryBlock ? esc(r.entryBlock) : 'consentiti', r.entryBlock ? 'am' : 'up']
-  ]) + '<div class="l" style="margin-top:8px">Reset della baseline (registro)</div>' +
+    ['Ingressi', r.entryBlock ? esc(r.entryBlock) : (r.sizerBlock ? 'bloccati dal Sizer' : 'consentiti'), r.entryBlock || r.sizerBlock ? 'am' : 'up'],
+    ['Sizer', r.sizerBlock ? esc(r.sizerBlock.category) : 'nessun blocco globale', r.sizerBlock ? 'am' : ''],
+    ['Ultimo rifiuto del Sizer', r.lastSizerReject ? esc(r.lastSizerReject.ticker + ' [' + r.lastSizerReject.code + '] ' + r.lastSizerReject.category) + ' ' + hm(r.lastSizerReject.at) : 'nessuno']
+  ]) + (r.sizerBlock ? '<div class="s am">' + esc(r.sizerBlock.reason) + '</div>' : '') + (r.lastSizerReject ? '<div class="s">' + esc(r.lastSizerReject.reason) + '</div>' : '') + '<div class="l" style="margin-top:8px">Reset della baseline (registro)</div>' +
     (bl.length ? bl.slice(0, 5).map(function (b) { return '<div class="s">' + hm(b.t) + ' ' + esc(b.reason) + ' ' + U(b.from) + ' &rarr; ' + U(b.to) + ' (' + esc(b.by) + ')</div>'; }).join('') : '<div class="s">nessun reset registrato</div>');
 }
 
 function diag(j) {
   var c = j.candidates || [];
-  $('dg').innerHTML = c.length ? '<table><tr><th>Ora</th><th>Token</th><th>Score</th><th>Esito</th><th>Perche</th></tr>' + c.map(function (x) {
+  $('dg').innerHTML = c.length ? '<table><tr><th>Ora</th><th>Token</th><th>Score</th><th>Market cap</th><th>FDV</th><th>Liquidita</th><th>Esito</th><th>Perche</th></tr>' + c.map(function (x) {
+    var mk = x.market || {}, mt = mk.receivedAt ? esc(srcl(mk.source)) + ' ' + hm(mk.receivedAt) : '';
     var e = x.explain || {}, rel = e.reliability === undefined ? '' : ' | affidabilita ' + F(N(e.reliability) * 100, 0) + '%';
-    return '<tr><td class="mu">' + hm(x.at) + '</td><td>' + esc(x.ticker) + '</td><td>' + F(x.score, 1) + '</td><td class="' + (x.ok ? 'up' : 'am') + '">' + (x.ok ? 'CANDIDATO' : esc(x.code) + ' ' + esc(x.reason || '')) + '</td><td class="w mu">' + esc(e.summary || '') + rel + '</td></tr>';
+    return '<tr><td class="mu">' + hm(x.at) + '</td><td>' + esc(x.ticker) + (mt ? '<div class="s">' + mt + '</div>' : '') + '</td><td>' + F(x.score, 1) + '</td><td title="' + mt + '">' + M(mk.marketCapUsd) + '</td><td title="' + mt + '">' + M(mk.fdvUsd) + '</td><td title="' + mt + '">' + M(mk.liquidityUsd) + '</td><td class="' + (x.ok ? 'up' : 'am') + '">' + (x.ok ? 'CANDIDATO' : esc(x.code) + ' ' + esc(x.reason || '')) + '</td><td class="w mu">' + esc(e.summary || '') + rel + '</td></tr>';
   }).join('') + '</table>' : '<div class="s">nessuna valutazione recente arrivata al punteggio</div>';
 }
 
